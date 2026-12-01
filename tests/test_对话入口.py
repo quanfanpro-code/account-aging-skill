@@ -53,6 +53,9 @@ def test_真实多时点导出不误删同日同金额的两个余额层(tmp_pat
         layers=[row for row in details if str(row['截止日期'])[:10]==cutoff and row['科目名称']==category]
         assert len(layers)==2 and sum(row['金额'] for row in layers)==final['期末余额']==200
     assert all(s.sheet_properties.tabColor is None for s in book if not s.title.endswith('账龄结果'))
+    policy=data(book['票据口径确认'])
+    assert len(policy)==1 and policy[0]['单位']=='单位甲'
+    assert policy[0]['金额']==200 and policy[0]['连续计龄'] is True
     book.close()
     assert hashlib.sha256(Path(config['input']).read_bytes()).digest()==original
 
@@ -68,6 +71,7 @@ def test_不明票据对话确认后才导出且保留依据(tmp_path):
     row=next(row for row in data(book['2025-12-31账龄结果']) if row['科目名称']=='应收票据')
     assert row['1年以内']==200
     assert '已终止确认' in data(book['特殊事项'])[0]['处理依据']
+    assert data(book['票据口径确认'])[0]['连续计龄'] is False
     book.close()
 
 

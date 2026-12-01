@@ -17,6 +17,8 @@ class AgingEntry:
     reclassified_from: str = ""  # 本笔款项重分类前的科目；普通款项留空
     reclassification_total: float = 0.0  # 原分户反向余额总额，对抵前口径
     bill_transfer_note: str = ""  # 应收与票据之间转科目时保留的连续计龄路径
+    continuity_parts: tuple[tuple[int, tuple[str, ...]], ...] = ()  # 以分记录同源批次的各段及承接链
+    continuity_origin: str = ""  # 跨单位、科目和报告追溯采用的原批次编号
 
 
 @dataclass

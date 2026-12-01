@@ -4,6 +4,7 @@ from datetime import date
 from pathlib import Path
 import json
 import sys
+from time import perf_counter
 import zipfile
 
 sys.dont_write_bytecode=True
@@ -14,6 +15,7 @@ from src.core.workflow import AgingWorkflow
 from src.core.report import ReportGenerator
 from src.core.receivable_bills import BillConfirmationRequired
 from src.core.名称归一 import normalize_accounts
+from src.core.辅助维度 import choose_dimensions, DIMENSION_FIELDS, ENTRY_FIELDS
 
 DEFAULT_BUCKETS=[(0,365),(365,730),(730,1095),(1095,1460),(1460,1825),(1825,9999)]
 DEFAULT_LABELS=['1年以内','1—2年','2—3年','3—4年','4—5年','5年以上']
@@ -22,7 +24,7 @@ DEFAULT_LABELS=['1年以内','1—2年','2—3年','3—4年','4—5年','5年�
 def load_inputs(config):
     source=Path(config['input']).resolve()
     if not source.is_file(): raise ValueError('找不到指定账表文件')
-    journal=pd.read_excel(source,sheet_name=config.get('journal_sheet',0),header=config.get('journal_header',0))
+    journal=pd.read_excel(source,sheet_name=config.get('journal_sheet',0),header=config.get('journal_header',0),engine='openpyxl')
     journal=journal.rename(columns=config.get('journal_columns',{}))
     if journal.columns.duplicated().any(): raise ValueError('列映射产生重名列，请agent选择唯一的科目及单位列')
     required=['日期','科目编码','科目名称','明细名称','借方金额','贷方金额']
@@ -44,7 +46,7 @@ def load_inputs(config):
             raise ValueError('没有期初表时，须先通过对话确认历史完整且期初为0，再设置zero_opening')
         opening=pd.DataFrame(columns=['科目编码','科目名称','明细名称','借方余额','贷方余额'])
     else:
-        opening=pd.read_excel(source,sheet_name=opening_sheet,header=config.get('opening_header',0)).rename(columns=config.get('opening_columns',{}))
+        opening=pd.read_excel(source,sheet_name=opening_sheet,header=config.get('opening_header',0),engine='openpyxl').rename(columns=config.get('opening_columns',{}))
         if opening.columns.duplicated().any():raise ValueError('期初列映射产生重名列，请选择唯一映射')
         if '原账行号' not in opening:
             opening['原账行号']=range(config.get('opening_header',0)+2,len(opening)+config.get('opening_header',0)+2)
@@ -56,6 +58,7 @@ def load_inputs(config):
 
 
 def execute(config,*,inspect_only=False):
+    started = perf_counter()
     source,opening,journal=load_inputs(config)
     cutoffs=[date.fromisoformat(item) for item in config['cutoffs']]
     if not cutoffs or len(set(cutoffs))!=len(cutoffs): raise ValueError('至少提供一个不重复的截止日期')
@@ -69,6 +72,13 @@ def execute(config,*,inspect_only=False):
         raise ValueError('账龄分档须覆盖从0天开始的连续区间')
     labels=config.get('bucket_labels',DEFAULT_LABELS if buckets==DEFAULT_BUCKETS else None)
     ReportGenerator._get_bucket_labels({'buckets':buckets,'bucket_labels':labels})
+    original_journal_count = len(journal)
+    opening, journal, dimension_records, dimension_questions = choose_dimensions(
+        opening, journal, config.get('dimension_choices'))
+    if dimension_questions:
+        return {'status': 'needs_dimension_decisions', '维度待选': dimension_questions,
+                '读取序时账行数': original_journal_count,
+                '说明': '按科目向用户列出可选维度、各自借贷合计及原因，确认后再计算。'}
     normalized=normalize_accounts(opening,journal,config)
     if normalized['status']!='ready':
         return {'status':normalized['status'],'名称候选数量':normalized['candidate_count'],
@@ -86,14 +96,45 @@ def execute(config,*,inspect_only=False):
     output=Path(config['output']).resolve() if not inspect_only else None
     if output and (output==source or output.exists()): raise ValueError('输出路径已存在或指向源文件；由agent按文件保护规则安排最终保存，不得覆盖源账')
     frames=[];shared={};summaries=[];generator=ReportGenerator()
+    candidate_groups, reviewed_groups, reviewed_rows = set(), set(), set()
+    local_confirmations, local_exclusions = set(), set()
+    model_queue, pending_transfers = {}, {}
+    deferred = config.get('transfer_review_notes', {})
+    screening_seconds, reuse = 0, 0
     for cutoff in cutoffs:
         flow=AgingWorkflow(cutoff,buckets,opening_date=opening_date,
             opening_aging_columns={(part['lower'],part['upper']):part['column'] for part in config.get('opening_aging_columns',[])})
         try:
             results=flow.run(opening,journal,temporary_assignments=assignments,name_decisions=decisions,
-                include_receivable_bills=config.get('include_receivable_bills',True),bill_decisions=config.get('bill_decisions'))
+                include_receivable_bills=config.get('include_receivable_bills',True),bill_decisions=config.get('bill_decisions'),
+                transfer_decisions=config.get('transfer_decisions'))
         except BillConfirmationRequired as error:
             return {'status':'needs_bill_decisions','截止日期':str(cutoff),'票据确认':error.candidates}
+        review, stats = flow.transfer_review, flow.transfer_review['统计']
+        current_reviewed = set(stats['模型复核组标识'])
+        reviewed_rows.update(stats['模型复核原账行'])
+        candidate_groups.update(stats['候选组标识'])
+        local_confirmations.update((r['转出行'], r['转入行'], r['金额']) for r in review['本地确认'])
+        local_exclusions.update((r['原账行号'], r.get('涉及原账行', '')) for r in review['本地排除'])
+        screening_seconds += stats['本地筛选秒数']
+        current_pending = list(review['待核实'])
+        for item in review['模型复核']:
+            group = item['候选编号']
+            decision = deferred.get(group)
+            if decision and decision.get('依据'):
+                current_pending.append({**item, '待核实原因': decision['依据']})
+                if decision.get('决定来源') == '模型复核':
+                    current_reviewed.add(group)
+                    reviewed_rows.update(r['原账行号'] for r in item['原账分录'])
+            else:
+                model_queue[group] = item
+                current_pending.append(item)
+        reuse += len(current_reviewed & reviewed_groups)
+        reviewed_groups.update(current_reviewed)
+        for item in current_pending:
+            group = item['候选编号']
+            if group not in model_queue:
+                pending_transfers[group] = item
         report_config={'cutoff_date':cutoff,'buckets':buckets,'bucket_labels':labels,
             'aging_mode':'无期初，完整历史从0计算' if config.get('zero_opening') else '按提供的期初计算',
             'opening_date':opening_date,'source_results':flow.source_results,
@@ -102,6 +143,10 @@ def execute(config,*,inspect_only=False):
             'transfer_records':flow.transfer_records,'confirmation_records':[
                 item for item in flow.confirmation_records if not config.get('normalize_names',True) or item['类型']!='单位名称'],
             'bill_transfer_records':flow.bill_transfer_records,
+            'bill_policy_records':flow.bill_policy_records,
+            'continuity_records':flow.continuity_records,
+            'continuity_consumed':flow.continuity_consumed,
+            'transfer_pending':current_pending,
             'temporary_identification_records':flow.temporary_identification_records}
         for title,frame in generator.build_frames(results,report_config):
             if title=='账龄计算结果':
@@ -117,15 +162,29 @@ def execute(config,*,inspect_only=False):
         summaries.append({'截止日期':str(cutoff),'最终分户数':len(results),
             '借方余额':round(sum(r.closing_balance for r in results if r.direction=='debit'),2),
             '贷方余额':round(sum(r.closing_balance for r in results if r.direction=='credit'),2),
-            '票据承接金额':round(sum(item['承接金额'] for item in flow.bill_transfer_records),2)})
-    if inspect_only:
-        return {'status':'ready','读取序时账行数':len(journal),'名称归一':normalized['stats'],'计算预览':summaries}
+            '票据承接金额':round(sum(item['承接金额'] for item in flow.bill_transfer_records),2),
+            '往来转移待核实组数':len(current_pending)})
+    overview = {'读取序时账行数': original_journal_count, '去重后序时账行数': len(journal),
+                '辅助维度取舍数': len(dimension_records), '名称归一': normalized['stats'],
+                '转移待复核': list(model_queue.values()), '转移待核实': list(pending_transfers.values()),
+                '转移统计': {'唯一候选组数': len(candidate_groups), '本地确认笔数': len(local_confirmations),
+                           '本地排除数': len(local_exclusions), '待核实组数': len(pending_transfers),
+                           '模型实际复核组数': len(reviewed_groups),
+                           '模型实际复核原账行数': len(reviewed_rows), '跨截止日复用次数': reuse,
+                           '本地筛选秒数': round(screening_seconds, 6)}}
+    if inspect_only or model_queue:
+        overview['运行总秒数'] = round(perf_counter() - started, 6)
+        return {'status': 'needs_transfer_decisions' if model_queue else 'ready',
+                **overview, '计算预览': summaries}
     # 相同日期、金额的两个余额层也可能是真实的两笔款项，不按展示内容去重。
     if normalized['changes']:frames.append(('名称归一对照',pd.DataFrame(normalized['changes'])))
     if normalized['decisions']:frames.append(('名称核查依据',pd.DataFrame(normalized['decisions'])))
     frames += [(title,pd.concat(parts,ignore_index=True)) for title,parts in shared.items()]
+    if dimension_records:
+        frames.append(('辅助核算维度取舍', pd.DataFrame(dimension_records)))
     journal_columns=[name for name in ['原账行号','日期','凭证号','科目编码','科目名称','原始往来单位','明细名称','借方金额','贷方金额','摘要','票据类型','票据号',
-        '原科目编码','原科目名称','原账文件','原账工作表','输入补充依据'] if name in journal]
+        '原科目编码','原科目名称','原账文件','原账工作表','输入补充依据','业务单号','对方科目',
+        '辅助核算编码','账套','核算组织','币种','凭证字','记账顺序','过账序号',*DIMENSION_FIELDS,*ENTRY_FIELDS] if name in journal]
     frames.append(('计算用序时账',journal[journal_columns].rename(columns={'明细名称':'往来单位'})))
     if not opening.empty: frames.append(('计算用期初',opening))
     if config.get('include_receivable_bills',True):
@@ -144,7 +203,8 @@ def execute(config,*,inspect_only=False):
     make_excel(frames,str(output),postprocess=finish_layout)
     with zipfile.ZipFile(output) as archive:
         if archive.testzip() is not None: raise ValueError('导出文件损坏，停止交付')
-    return {'status':'complete','output':str(output),'读取序时账行数':len(journal),'名称归一':normalized['stats'],'结果':summaries}
+    return {'status':'complete','output':str(output),**overview,'结果':summaries,
+            '运行总秒数':round(perf_counter()-started,6)}
 
 
 def main():

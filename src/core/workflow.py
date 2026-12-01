@@ -7,7 +7,9 @@ from src.core.current_accounts import ACCOUNT_RULES,CATEGORIES,CATEGORY_COLUMN,D
 from src.core.orchestrator import AgingOrchestrator
 from src.core.fifo_engine import FIFOEngine
 from src.core.temporary_transfers import identify_temporary,mark_transfers
-from src.core.receivable_bills import ReceivableBillEngine
+from src.core.receivable_bills import ReceivableBillEngine, money
+from src.core.连续计龄 import ContinuityLedger, after_consuming, planned_bills, temporary_moves
+from src.core.往来转移识别 import postings, review_transfers
 
 PAIRS=(('应收账款','预收账款'),('预付账款','应付账款'),('其他应收款','其他应付款'),('合同资产','合同负债'))
 RULES={name:(code,direction) for name,code,direction in ACCOUNT_RULES}
@@ -23,7 +25,7 @@ class AgingWorkflow:
     @staticmethod
     def preflight(opening,journal):return detect(opening,journal)
 
-    def run(self,opening,journal,*,temporary_assignments=None,name_decisions=None,include_receivable_bills=False,bill_decisions=None):
+    def run(self,opening,journal,*,temporary_assignments=None,name_decisions=None,include_receivable_bills=False,bill_decisions=None,transfer_decisions=None):
         temporary_assignments=temporary_assignments or {};name_decisions=name_decisions or {}
         pending=self.preflight(opening,journal)
         for item in pending.temporary:
@@ -36,7 +38,7 @@ class AgingWorkflow:
             df=df.copy()
             if '科目编码' not in df:df['科目编码']=''
             if '科目名称' not in df:df['科目名称']=''
-            if include_receivable_bills and kind=='journal' and '原账行号' not in df:
+            if kind=='journal' and '原账行号' not in df:
                 df['原账行号']=range(2,len(df)+2)
             names=df['科目名称'].fillna('').astype(str)
             is_bill=names.str.contains('应收票据') | (df['科目编码'].astype(str).str.startswith('1121') & ~names.str.contains('|'.join(CATEGORIES)))
@@ -45,16 +47,16 @@ class AgingWorkflow:
             selected['_原科目编码']=selected.get('原科目编码',selected['科目编码']);selected['_原单位名称']=selected['明细名称']
             selected['_原科目名称']=selected.get('原科目名称',selected['_原科目名称'])
             selected['_是否暂估']=[bool(temporary_account_name(r['科目名称'],r['科目编码'])) for _,r in selected.iterrows()]
-            drop=[]
-            for index,row in selected.iterrows():
-                category=row[CATEGORY_COLUMN]
-                if row['_是否暂估']:
-                    category=temporary_assignments[temporary_account_scope(row['科目编码'],row['科目名称'])]
-                    if category is None:drop.append(index);continue
-                code,direction=RULES[category]
-                selected.loc[index,['科目编码','科目名称',CATEGORY_COLUMN,DIRECTION_COLUMN]]=[code,category,category,direction]
-                selected.loc[index,'明细名称']=aliases.get(row['明细名称'],row['明细名称'])
-            selected=selected.drop(index=drop)
+            selected[CATEGORY_COLUMN] = [
+                temporary_assignments[temporary_account_scope(code, name)] if temporary else category
+                for code, name, temporary, category in zip(selected['科目编码'], selected['科目名称'],
+                                                           selected['_是否暂估'], selected[CATEGORY_COLUMN])
+            ]
+            selected = selected.loc[selected[CATEGORY_COLUMN].notna()].copy()
+            selected['科目编码'] = selected[CATEGORY_COLUMN].map(lambda category: RULES[category][0])
+            selected['科目名称'] = selected[CATEGORY_COLUMN]
+            selected[DIRECTION_COLUMN] = selected[CATEGORY_COLUMN].map(lambda category: RULES[category][1])
+            selected['明细名称'] = selected['明细名称'].map(lambda name: aliases.get(name, name))
             if include_receivable_bills:
                 bills=df[is_bill].copy()
                 bills['_原科目编码']=bills.get('原科目编码',bills['科目编码'])
@@ -68,14 +70,47 @@ class AgingWorkflow:
         self.opening_input=prepare(opening,'opening');self.journal_input=prepare(journal,'journal')
         self.journal_input,self.temporary_identification_records=identify_temporary(self.journal_input,self.cutoff_date)
         self.journal_input,self.transfer_records=mark_transfers(self.journal_input,self.cutoff_date)
-        orch=AgingOrchestrator(self.cutoff_date,self.buckets,opening_date=self.opening_date,opening_aging_columns=self.opening_aging_columns,on_progress=self.on_progress)
-        source=orch.run(self.opening_input,self.journal_input)
-        self.bill_transfer_records=[];self.bill_policy_records=[]
+        rows = postings(self.journal_input)
+        indexed = {row.id: row for row in rows}
+        temporary = temporary_moves(self.transfer_records, indexed)
+        reserved = defaultdict(int)
+        ticket_links = []
+        active = {link.source.key for link in temporary}
+        self.bill_transfer_records = []
+        self.bill_policy_records = []
         if include_receivable_bills:
-            bill_engine=ReceivableBillEngine(self.cutoff_date,self.buckets,opening_date=self.opening_date,opening_aging_columns=self.opening_aging_columns)
-            bill_results=bill_engine.run(self.opening_input,self.journal_input,decisions=bill_decisions)
-            source=[r for r in source if r.subject_code not in ('1121','1122')]+bill_results
-            self.bill_transfer_records=bill_engine.transfer_records;self.bill_policy_records=bill_engine.policy_records
+            planner = ReceivableBillEngine(self.cutoff_date, self.buckets)
+            ticket_links = planned_bills(planner, self.journal_input, indexed, bill_decisions)
+            self.bill_policy_records = planner.policy_records
+            for item in self.bill_policy_records:
+                reserved[item['转出行'], -1] += money(item['金额'])
+                reserved[item['转入行'], 1] += money(item['金额'])
+            for frame in (self.opening_input, self.journal_input):
+                ticket = frame[frame['科目编码'].isin(('1121', '1122'))]
+                active.update(zip(ticket['明细名称'], ticket['科目编码']))
+        links, self.transfer_review = review_transfers(
+            self.opening_input, rows, cutoff=self.cutoff_date, decisions=transfer_decisions,
+            reserved=reserved, raw_journal=journal,
+        )
+        if links and len({row.scope for row in rows if any(row.scope)}) > 1:
+            raise ValueError('承接计算须按同一账套、核算组织和本位币提供账表')
+        for link in links:
+            active.add(link.source.key)
+            active.add(link.target.key)
+
+        def outside_replay(frame):
+            mask = [(unit, code) not in active for unit, code in zip(frame['明细名称'], frame['科目编码'])]
+            return frame.loc[mask]
+
+        orch = AgingOrchestrator(self.cutoff_date, self.buckets, opening_date=self.opening_date,
+                                 opening_aging_columns=self.opening_aging_columns, on_progress=self.on_progress)
+        source = orch.run(outside_replay(self.opening_input), outside_replay(self.journal_input))
+        ledger = ContinuityLedger(self.cutoff_date, self.buckets, self.opening_date, self.opening_aging_columns)
+        source += ledger.run(self.opening_input, rows, [*ticket_links, *links], temporary, active)
+        self.continuity_records = ledger.records
+        self.continuity_consumed = ledger.consumed
+        self.bill_transfer_records = ledger.bill_records
+        self.transfer_review['待核实'].extend(ledger.issues)
         self.source_results=source;self.last_warnings=orch.last_warnings;self.last_stats=orch.last_stats;self.last_direction_log=orch.last_direction_log
         self.reclassification_records=[];positive=[]
         for r in source:
@@ -83,14 +118,21 @@ class AgingWorkflow:
                 raise ValueError(f'{r.detail_name}应收票据为贷方余额{-r.closing_balance:,.2f}元，需核对票据收付及结算客户，不能自动改列预收账款')
             if r.closing_balance>=-.005:positive.append(r);continue
             target=OPPOSITE[r.subject_name];code,direction=RULES[target]
-            txn=self.journal_input[(self.journal_input['科目编码']==r.subject_code)&(self.journal_input['明细名称']==r.detail_name)]
-            transactions=[{'date':x['日期'].date() if hasattr(x['日期'],'date') else x['日期'],'debit':float(x['借方金额'] or 0),'credit':float(x['贷方金额'] or 0),'_转科目借方':x.get('_转科目借方',0),'_转科目贷方':x.get('_转科目贷方',0)} for _,x in txn.iterrows() if pd.notna(x['日期']) and (x['日期'].date() if hasattr(x['日期'],'date') else x['日期'])<=self.cutoff_date]
-            opening_buckets=[-x for x in r.opening_bucket_totals] if r.opening_balance<0 and r.opening_bucket_totals else None
-            ranges=[k for k in sorted(self.opening_aging_columns)] if opening_buckets else None
-            converted=FIFOEngine(self.cutoff_date,self.buckets,direction).calculate(code,target,r.detail_name,-r.opening_balance,transactions,opening_buckets=opening_buckets,opening_date=self.opening_date,opening_bucket_ranges=ranges)
-            if include_receivable_bills and r.subject_code=='1122':
-                entries=[replace(e,amount=-e.amount,bucket_index=FIFOEngine(self.cutoff_date,self.buckets)._find_bucket(e.days)) for e in r.entries if e.amount<0]
-                converted=replace(converted,entries=entries,bucket_totals=[sum(e.amount for e in entries if e.bucket_index==i) for i in range(len(self.buckets))])
+            engine = FIFOEngine(self.cutoff_date, self.buckets, direction)
+            if (r.detail_name, r.subject_code) in active:
+                entries = [replace(e, amount=-e.amount, bucket_index=engine._find_bucket(e.days))
+                           for e in r.entries if e.amount < 0]
+                converted = replace(r, subject_code=code, subject_name=target, direction=direction,
+                                    opening_balance=-r.opening_balance, closing_balance=-r.closing_balance,
+                                    negative_balance=0, entries=entries,
+                                    bucket_totals=[sum(e.amount for e in entries if e.bucket_index == i)
+                                                   for i in range(len(self.buckets))])
+            else:
+                txn=self.journal_input[(self.journal_input['科目编码']==r.subject_code)&(self.journal_input['明细名称']==r.detail_name)]
+                transactions=[{'date':x['日期'].date() if hasattr(x['日期'],'date') else x['日期'],'debit':float(x['借方金额'] or 0),'credit':float(x['贷方金额'] or 0),'_转科目借方':x.get('_转科目借方',0),'_转科目贷方':x.get('_转科目贷方',0)} for _,x in txn.iterrows() if pd.notna(x['日期']) and (x['日期'].date() if hasattr(x['日期'],'date') else x['日期'])<=self.cutoff_date]
+                opening_buckets=[-x for x in r.opening_bucket_totals] if r.opening_balance<0 and r.opening_bucket_totals else None
+                ranges=[k for k in sorted(self.opening_aging_columns)] if opening_buckets else None
+                converted=engine.calculate(code,target,r.detail_name,-r.opening_balance,transactions,opening_buckets=opening_buckets,opening_date=self.opening_date,opening_bucket_ranges=ranges)
             if abs(converted.closing_balance+r.closing_balance)>.01:raise ValueError('重分类金额不平衡')
             # 来源随每笔余额层保留，合并和对抵后仍能区分普通款项与重分类转入款项。
             converted.entries=[replace(e,reclassified_from=r.subject_name,reclassification_total=round(-r.closing_balance,2)) for e in converted.entries]
@@ -118,7 +160,7 @@ class AgingWorkflow:
             # 同档也按实际来源的账龄从老到新扣减，追溯明细与最终分档一致。
             for index in sorted(range(len(entries)),key=lambda i:(entries[i].bucket_index,entries[i].days),reverse=True):
                 e=entries[index];consumed=min(e.amount,remaining)
-                entries[index]=replace(e,amount=e.amount-consumed);remaining-=consumed
+                entries[index]=after_consuming(e,consumed) if e.continuity_parts else replace(e,amount=e.amount-consumed);remaining-=consumed
             entries=[e for e in entries if e.amount>.000000001]
             buckets=[sum(e.amount for e in entries if e.bucket_index==i) for i in range(len(self.buckets))]
             if abs(sum(buckets)-abs(net))>.01:raise ValueError(f'{unit} 最终账龄分档不平衡')

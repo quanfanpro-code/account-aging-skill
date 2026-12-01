@@ -111,6 +111,7 @@ def mark_transfers(journal,cutoff):
                     records.append({'单位':unit,'归集科目':category,'暂估科目':subject(t),'正式科目':subject(n),
                         '暂估日期':str(t['date']),'暂估凭证':text(t['row'].get('凭证号')),'正式日期':str(n['date']),
                         '正式凭证':text(n['row'].get('凭证号')),'承接金额':amount,'承接规则':'FIFO，保留原余额层及其发生日期',
+                         '_转出行':out['row'].get('原账行号'), '_转入行':entry['row'].get('原账行号'),
                         '暂估来源':text(t['row'].get('_来源工作表')),'正式来源':text(n['row'].get('_来源工作表'))})
         carry(temp,normal)
         # 正常科目转回暂估须明示转暂估；普通核销与暂估新增不能自动互相抵消。

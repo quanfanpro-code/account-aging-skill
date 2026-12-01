@@ -12,6 +12,7 @@ from make_excel import ROW_HEIGHT, col_letter, make_excel
 from src.core.current_accounts import BLANK_DETAIL, classify_current_account
 from src.core.models import AgingResult
 from src.core.temporary_transfers import TRANSFER_COLUMNS
+from src.core.往来转移识别 import NAMES as CONTINUITY_NAMES
 
 PathLike = Union[str, Path]
 
@@ -68,10 +69,104 @@ class ReportGenerator:
             if isinstance(config.get(key),pd.DataFrame):sheets.append((title,config[key]))
         if config.get('bill_transfer_records'):
             sheets.append(('票据连续计龄依据',pd.DataFrame(config['bill_transfer_records'])))
+        if config.get('bill_policy_records'):
+            sheets.append(('票据口径确认',pd.DataFrame(config['bill_policy_records'])))
+        if config.get('continuity_records'):
+            sheets.append(('连续计龄明细', self._continuity_frames(aging_results, source,
+                           config['continuity_records'], config.get('continuity_consumed', {}))))
+        if config.get('transfer_pending'):
+            sheets.append(('往来转移待核实', pd.DataFrame([
+                {'候选编号': item['候选编号'], '待核实原因': item['待核实原因'],
+                 '原账行号': '、'.join(str(r['原账行号']) for r in item['原账分录']),
+                 '相关分户': '；'.join('/'.join(k) for k in item.get('涉及分户', ())),
+                 '原摘要': '；'.join(r['摘要'] for r in item['原账分录'] if r['摘要'])}
+                for item in config['transfer_pending']
+            ])))
         if config.get('temporary_identification_records'):
             sheets.append(('暂估识别依据',pd.DataFrame(config['temporary_identification_records'])))
         sheets.append(('参数说明',self._build_config(config)))
         return sheets
+
+    @staticmethod
+    def _continuity_frames(results, raw_results, records, consumed):
+        history = {}
+        for item in records:
+            key = (item['事项编号'], item['原批次编号'])
+            if key not in history:
+                history[key] = dict(item)
+            else:
+                history[key]['承接金额'] = round(history[key]['承接金额'] + item['承接金额'], 2)
+
+        def balances(items):
+            amounts = defaultdict(int)
+            places = defaultdict(set)
+            for result in items:
+                for entry in result.entries:
+                    for cents, path in entry.continuity_parts:
+                        for event in dict.fromkeys(path):
+                            key = event, entry.continuity_origin
+                            amounts[key] += cents
+                            places[key].add(f'{result.detail_name}｜{result.subject_name}')
+            return amounts, places
+
+        final, locations = balances(results)
+        before, _ = balances(raw_results)
+        reversed_events = {item['冲回原事项'] for item in records if item['冲回原事项']}
+        rows = []
+        for key, item in history.items():
+            original = item.pop('承接金额')
+            remaining = final[key]
+            status = item['状态']
+            if remaining:
+                status = '期末仍在账' if remaining == round(original * 100) else '部分在账'
+            elif before[key]:
+                status = '对抵后无列示'
+            elif status not in ('转入记账日未到', '已冲回'):
+                if key[0] in reversed_events:
+                    status = '已冲回'
+                elif consumed.get(key):
+                    status = '已核销'
+                else:
+                    status = '期末无在账批次'
+            rows.append({**item, '历史承接发生额': original, '期末在账金额': remaining / 100,
+                         '期末列示分户': '；'.join(sorted(locations[key])), '期末状态': status})
+        return pd.DataFrame(rows)
+
+    @staticmethod
+    def _continuity_notes(results, config):
+        events = {}
+        departures = defaultdict(lambda: defaultdict(int))
+        for item in config.get('continuity_records', ()):
+            events[item['事项编号']] = item
+            if item['状态'] != '已冲回' and (
+                item['转出单位'], item['转出科目']
+            ) != (item['转入单位'], item['转入科目']):
+                key = item['转出科目'], item['转出单位']
+                departures[key][item['类型']] += round(item['承接金额'] * 100)
+        pending = {tuple(key) for item in config.get('transfer_pending', ())
+                   for key in item.get('涉及分户', ())}
+        notes = {}
+        for result in results:
+            grouped = defaultdict(int)
+            for entry in result.entries:
+                for cents, trail in entry.continuity_parts:
+                    unique = {events[event]['类型']: events[event] for event in trail if event in events}
+                    if unique:
+                        details = tuple(sorted(
+                            f"{kind} {item['转出单位']}/{item['转出科目']}→{item['转入单位']}/{item['转入科目']}"
+                            for kind, item in unique.items()))
+                        grouped[details] += cents
+            key = result.subject_name, result.detail_name
+            result_notes = [f"【{'、'.join(details)}】期末在账{amount / 100:,.2f}元"
+                            for details, amount in grouped.items()]
+            for kind, amount in departures[key].items():
+                result_notes.append(f'【{kind}】转出发生额{amount / 100:,.2f}元')
+            presented = {result.subject_name, *(e.reclassified_from for e in result.entries)}
+            if any((result.detail_name, code) in pending
+                   for code, name in CONTINUITY_NAMES.items() if name in presented):
+                result_notes.append('【预览】往来转移待核实，账龄分档以核实后结果为准')
+            notes[key] = result_notes
+        return notes
 
     def _build_final_summary(self, results: list[AgingResult], config: dict):
         labels=self._get_bucket_labels(config)
@@ -112,11 +207,15 @@ class ReportGenerator:
         offsets = {(item['单位'],item['往来组合']):item['对抵金额']
                    for item in config.get('offset_records', []) if item['对抵金额']>.005}
         remarks = {}
+        continuous = ReportGenerator._continuity_notes(aging_results, config)
         for result in aging_results:
+            key = result.subject_name, result.detail_name
             pair = pairs.get(result.subject_name)
             if not pair:
+                notes = continuous[key]
                 if any(entry.bill_transfer_note for entry in result.entries):
-                    remarks[(result.subject_name,result.detail_name)]='【票据连续计龄】沿用原始债权账龄，转科目不重新起算；详见期末余额构成及账龄依据'
+                    notes = ['【票据连续计龄】沿用原始债权账龄'] + notes
+                remarks[key] = '；'.join(notes)
                 continue
             transfers = by_group.get((result.detail_name,pair), [])
             offset = offsets.get((result.detail_name,' / '.join(pair)), 0)
@@ -125,7 +224,7 @@ class ReportGenerator:
                 note += ('；' if note else '')+f'同单位成对对抵{offset:,.2f}元，期末余额已按净额列示'
             if any(entry.bill_transfer_note for entry in result.entries):
                 note += ('；' if note else '')+'【票据连续计龄】沿用原始债权账龄，详见余额构成依据'
-            remarks[(result.subject_name,result.detail_name)] = note
+            remarks[key] = '；'.join(filter(None, [note, *continuous[key]]))
         return remarks
 
     @staticmethod
@@ -144,7 +243,7 @@ class ReportGenerator:
                 continue
             text = str(value)
             spec = {"自动换行": True, "对齐": "left", "垂直": "center"}
-            if '【反向余额重分类】' in text or '【票据连续计龄】' in text:
+            if any(marker in text for marker in ('【反向余额重分类】', '【票据连续计龄】', '【预览】', '期末在账')):
                 spec.update({"底色": "FFF2CC", "字色": "9C0006", "加粗": True})
             plan.apply_overrides({f"{letter}{row}": spec})
             width = sum(2 if ord(char) > 127 else 1 for char in text)

@@ -1,0 +1,318 @@
+"""在同一原账时间线上扣减、移动并追踪往来余额批次。"""
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from datetime import timedelta
+
+from src.core.fifo_engine import FIFOEngine
+from src.core.models import AgingEntry, AgingResult
+from src.core.receivable_bills import money, text
+from src.core.往来转移识别 import (
+    BILL, NAMES, NORMAL, TEMPORARY, Transfer,
+)
+
+
+@dataclass
+class Lot:
+    key: tuple
+    entry: AgingEntry
+    cents: int
+    path: tuple[str, ...] = ()
+    bill: str = ''
+    temporary: bool = False
+
+
+def after_consuming(entry, amount):
+    """对抵消耗一个同源批次时同步扣减其承接份额。"""
+    left = money(amount)
+    parts = []
+    for cents, path in entry.continuity_parts:
+        take = min(left, cents)
+        if take < cents:
+            parts.append((cents - take, path))
+        left -= take
+    return replace(entry, amount=entry.amount - amount, continuity_parts=tuple(parts))
+
+
+class ContinuityLedger:
+    def __init__(self, cutoff, buckets, opening_date=None, opening_columns=None):
+        self.cutoff = cutoff
+        self.buckets = buckets
+        self.opening_date = opening_date
+        self.opening_columns = opening_columns or {}
+        self.fifo = FIFOEngine(cutoff, buckets)
+        self.lots = defaultdict(list)
+        self.records = []
+        self.bill_records = []
+        self.issues = []
+        self.consumed = defaultdict(int)
+
+    @staticmethod
+    def _eligible(lot, bill='', prior='', origin=''):
+        return ((not bill or lot.bill == bill)
+                and (not prior or lot.path and lot.path[-1] == prior)
+                and (not origin or origin in (lot.entry.source, str(lot.entry.source_date),
+                                              ':'.join(map(str, lot.key)))))
+
+    def _take(self, queue, cents, *, bill='', prior='', origin='', strict=False, temporary=False):
+        candidates = sorted((lot for lot in queue if self._eligible(lot, bill, prior, origin)),
+                            key=lambda lot: (temporary and lot.temporary, lot.entry.days), reverse=True)
+        if strict and sum(lot.cents for lot in candidates) < cents:
+            return [], cents
+        pieces = []
+        left = cents
+        for lot in candidates:
+            amount = min(lot.cents, left)
+            if amount:
+                pieces.append(replace(lot, cents=amount))
+                lot.cents -= amount
+                left -= amount
+            if not left:
+                break
+        if pieces:
+            queue[:] = [lot for lot in queue if lot.cents]
+        return pieces, left
+
+    def _add(self, key, side, lot):
+        taken, left = self._take(self.lots[key, -side], lot.cents)
+        self._record_consumption(taken)
+        if lot.cents > left:
+            self._record_consumption([replace(lot, cents=lot.cents - left)])
+        if left:
+            self.lots[key, side].append(replace(lot, cents=left))
+
+    def _opening(self, opening, earliest, active):
+        values = defaultdict(int)
+        buckets_by_key = defaultdict(list)
+        ranges = sorted(self.opening_columns)
+        for index, row in enumerate(opening.to_dict('records')):
+            key = (text(row.get('明细名称')), str(row.get('科目编码')))
+            if key not in active:
+                continue
+            raw = money(row.get('借方余额')) - money(row.get('贷方余额'))
+            values[key] += raw
+            if not raw:
+                continue
+            normal_sign = NORMAL[key[1]]
+            direction = 1 if raw > 0 else -1
+            effective = self.opening_date or (earliest[key] - timedelta(days=1) if key in earliest else self.cutoff)
+            opening_buckets = None
+            if ranges and self.opening_date:
+                signed = [money(row.get(self.opening_columns[part])) for part in ranges]
+                if sum(signed) != raw * normal_sign:
+                    raise ValueError(f'{key[0]}/{NAMES[key[1]]} 的期初分档与期初余额不一致')
+                opening_buckets = [amount * normal_sign * direction / 100 for amount in signed]
+                if not buckets_by_key[key]:
+                    buckets_by_key[key] = [0] * len(ranges)
+                buckets_by_key[key] = [old + new / 100 for old, new in zip(buckets_by_key[key], signed)]
+            initial = self.fifo.calculate(key[1], NAMES[key[1]], key[0], abs(raw) / 100, [],
+                                          opening_buckets=opening_buckets, opening_date=effective,
+                                          opening_bucket_ranges=ranges if opening_buckets else None)
+            for part, entry in enumerate(initial.entries):
+                lot = Lot(('期初', index, part), entry, money(entry.amount), bill=text(row.get('票据号')),
+                          temporary=bool(row.get('_是否暂估', False)))
+                self._add(key, direction, lot)
+        return values, buckets_by_key
+
+    @staticmethod
+    def _origin(lot):
+        return ':'.join(map(str, lot.key))
+
+    def _record_consumption(self, pieces):
+        for lot in pieces:
+            for event in dict.fromkeys(lot.path):
+                self.consumed[event, self._origin(lot)] += lot.cents
+
+    def _record(self, move, amount, lot=None, status='已承接'):
+        start = lot.entry.source_date if lot else None
+        item = {'事项编号': move.id, '类型': move.kind, '转出单位': move.source.unit,
+                '转出科目': NAMES[move.source.code], '转入单位': move.target.unit,
+                '转入科目': NAMES[move.target.code], '承接金额': amount / 100,
+                '原始日期': start, '原账龄依据': lot.entry.source if lot else '',
+                '原批次编号': self._origin(lot) if lot else '', '冲回原事项': move.reversal,
+                '上游事项': ' → '.join(lot.path) if lot else '',
+                '转出行': move.source.id, '转入行': move.target.id,
+                '转出日期': move.source.day.isoformat(), '转入日期': move.target.day.isoformat(),
+                '状态': status, '依据': move.basis}
+        self.records.append(item)
+        if move.kind == BILL:
+            self.bill_records.append({'单位': move.source.unit, '原科目': NAMES[move.source.code],
+                '转入科目': NAMES[move.target.code], '转科目日期': move.source.day,
+                '承接金额': amount / 100, '原始发生日期': start,
+                '票据号': move.target.bill or move.source.bill,
+                '凭证号': move.source.voucher or move.target.voucher,
+                '原账行号': f'{move.source.id} → {move.target.id}', '依据': move.basis})
+
+    def _pending(self, move, reason):
+        affected = {move.source.key, move.target.key}
+        if move.reversal:
+            affected.update(key for (key, _), queue in self.lots.items()
+                            if any(move.reversal in lot.path for lot in queue))
+        self.issues.append({'候选编号': move.id, '原账分录': [move.source.display(), move.target.display()],
+                            '涉及分户': [list(key) for key in sorted(affected)], '待核实原因': reason})
+
+    def _ordinary(self, row, side, cents):
+        if cents <= 0:
+            return
+        ticket = row.code == '1121'
+        taken, left = self._take(self.lots[row.key, -side], cents,
+                             bill=row.bill if ticket and side < 0 else '',
+                             strict=bool(ticket and side < 0 and row.bill))
+        self._record_consumption(taken)
+        if left and ticket and side < 0 and row.bill:
+            raise ValueError(f'{row.unit}/{row.bill} 指定票据余额不足，无法核销')
+        if left:
+            days = (self.cutoff - row.day).days
+            entry = AgingEntry(row.day.isoformat(), row.day, 0, days, self.fifo._find_bucket(days))
+            self.lots[row.key, side].append(Lot(('分录', row.id, side), entry, left, bill=row.bill,
+                                                temporary=bool(row.row.get('_是否暂估', False))))
+
+    def _tag_temporary(self, move):
+        queue = self.lots[move.source.key, move.side]
+        remaining = move.amount
+        additions = []
+        source_temporary = bool(move.source.row.get('_是否暂估', False))
+        for lot in sorted(queue, key=lambda item: item.entry.days, reverse=True):
+            if lot.temporary != source_temporary:
+                continue
+            if lot.entry.source_date and lot.entry.source_date > max(move.source.day, move.target.day):
+                continue
+            take = min(lot.cents, remaining)
+            if take:
+                self._record(move, take, lot)
+                lot.cents -= take
+                # 连续暂估链保留原来源，改为正式后退出暂估优先顺序。
+                additions.append(replace(lot, cents=take, path=(*lot.path, move.id),
+                                         temporary=bool(move.target.row.get('_是否暂估', False))))
+                remaining -= take
+            if not remaining:
+                break
+        queue[:] = [lot for lot in queue if lot.cents] + additions
+        if remaining:
+            self._record(move, remaining, status='承接后未留余额')
+
+    @staticmethod
+    def _reliable_order(move, day_vouchers):
+        if move.ordered or move.kind == BILL:
+            return True
+        for row in (move.source, move.target):
+            if not row.order_reliable and len(day_vouchers[row.key, row.day]) > 1:
+                return False
+        return True
+
+    def run(self, opening, rows, moves, temporary, active):
+        earliest = {}
+        day_vouchers = defaultdict(set)
+        active_rows = [row for row in rows if row.key in active and row.day <= self.cutoff]
+        for row in active_rows:
+            earliest.setdefault(row.key, row.day)
+            day_vouchers[row.key, row.day].add(row.group)
+        opening_raw, opening_buckets = self._opening(opening, earliest, active)
+        book_debits, book_credits = defaultdict(int), defaultdict(int)
+        departures, arrivals, temp_tags = defaultdict(list), defaultdict(list), defaultdict(list)
+        occupied = defaultdict(int)
+        in_transit = {}
+
+        for move in moves:
+            if not self._reliable_order(move, day_vouchers):
+                self._pending(move, '同日涉及多个凭证，先后顺序须核实')
+                continue
+            first = move.source
+            if move.source.group == move.target.group and move.target.position < first.position:
+                first = move.target
+            elif move.source.day == move.target.day and move.target.position < first.position:
+                self._pending(move, '转入行记录在转出行之前，须核实记账顺序')
+                continue
+            departures[first.id].append(move)
+            arrival_row = first if move.source.group == move.target.group else move.target
+            arrivals[arrival_row.id].append(move)
+        for move in temporary:
+            last = max((move.source, move.target), key=lambda row: (row.day, row.position))
+            temp_tags[last.id].append(move)
+
+        for row in active_rows:
+            book_debits[row.key] += money(row.row.get('借方金额'))
+            book_credits[row.key] += money(row.row.get('贷方金额'))
+            for move in departures[row.id]:
+                s, t = move.source, move.target
+                pieces, shortage = self._take(self.lots[s.key, move.side], move.amount, strict=True,
+                                               bill=s.bill if s.code == '1121' else '',
+                                               prior=move.reversal, origin=move.origin)
+                if shortage:
+                    if move.kind == BILL:
+                        raise ValueError(f'{s.unit} 转出科目或指定票据余额不足，无法承接')
+                    self._pending(move, '原款批次或未冲回余额不足，须核对原账及下游事项')
+                    continue
+                in_transit[move.id] = pieces
+                occupied[s.id, -move.side] += move.amount
+                occupied[t.id, move.side] += move.amount
+                if t.day > self.cutoff:
+                    for lot in pieces:
+                        self._record(move, lot.cents, lot, '转入记账日未到')
+            for move in arrivals[row.id]:
+                for lot in in_transit.pop(move.id, []):
+                    self._record(move, lot.cents, lot, '已冲回' if move.reversal else '已承接')
+                    path = lot.path[:-1] if move.reversal else (*lot.path, move.id)
+                    entry = lot.entry
+                    if move.kind == BILL:
+                        hop = f'{move.target.day} {NAMES[move.source.code]}→{NAMES[move.target.code]}'
+                        entry = replace(entry, bill_transfer_note='；'.join(filter(None, [entry.bill_transfer_note, hop])))
+                    self._add(move.target.key, move.side,
+                              replace(lot, entry=entry, path=path, bill=move.target.bill))
+            for move in temp_tags[row.id]:
+                self._tag_temporary(move)
+            for side in (NORMAL[row.code], -NORMAL[row.code]):
+                marked = money(row.row.get('_转科目借方' if side == 1 else '_转科目贷方'))
+                residual = row.amount(side) - marked - occupied[row.id, side]
+                if residual < 0:
+                    raise ValueError(f'原账第 {row.id} 行承接额度超限')
+                self._ordinary(row, side, residual)
+
+        results = []
+        for key in sorted(active):
+            if key not in opening_raw and key not in book_debits:
+                continue
+            unit, code = key
+            normal_side = NORMAL[code]
+            entries = []
+            for side in (normal_side, -normal_side):
+                by_origin = defaultdict(list)
+                for lot in self.lots[key, side]:
+                    by_origin[lot.key, lot.entry.bill_transfer_note].append(lot)
+                for group in by_origin.values():
+                    cents = sum(lot.cents for lot in group)
+                    entry = group[0].entry
+                    trace = tuple((lot.cents, lot.path) for lot in group) if any(lot.path for lot in group) else ()
+                    entries.append(replace(entry, amount=cents * side * normal_side / 100,
+                                           bucket_index=entry.bucket_index if side == normal_side else -1,
+                                           continuity_parts=trace, continuity_origin=self._origin(group[0])))
+            debit, credit = book_debits[key], book_credits[key]
+            balance = (opening_raw[key] + debit - credit) * normal_side
+            if sum(money(entry.amount) for entry in entries) != balance:
+                raise ValueError(f'{unit}/{NAMES[code]} 批次与原账分户余额不平衡')
+            buckets = [sum(money(e.amount) for e in entries if e.bucket_index == i) / 100
+                       for i in range(len(self.buckets))]
+            results.append(AgingResult(code, NAMES[code], unit, 'debit' if normal_side == 1 else 'credit',
+                                       opening_raw[key] * normal_side / 100, debit / 100, credit / 100,
+                                       balance / 100, entries=entries, bucket_totals=buckets,
+                                       negative_balance=sum(e.amount for e in entries if e.amount < 0),
+                                       opening_bucket_totals=opening_buckets[key], opening_date=self.opening_date))
+        return results
+
+
+def temporary_moves(records, rows):
+    result = []
+    for index, record in enumerate(records):
+        source, target = rows[record['_转出行']], rows[record['_转入行']]
+        result.append(Transfer(source, target, NORMAL[source.code], money(record['承接金额']),
+                               TEMPORARY, record['承接规则'], f'暂估:{source.id}:{target.id}:{index}'))
+    return result
+
+
+def planned_bills(planner, journal, indexed, decisions):
+    raw_rows = planner._rows(journal)
+    planner.all_rows = {row['id']: row for row in raw_rows}
+    rows = [row for row in raw_rows if row['day'] <= planner.cutoff_date]
+    links = planner._plan(rows, decisions)
+    return [Transfer(indexed[link['source']['id']], indexed[link['target']['id']], 1,
+                     link['amount'], BILL, link['basis'],
+                     f"票据:{link['source']['id']}:{link['target']['id']}") for link in links]
