@@ -11,6 +11,7 @@ import pandas as pd
 from make_excel import ROW_HEIGHT, col_letter, make_excel
 from src.core.current_accounts import BLANK_DETAIL, classify_current_account
 from src.core.models import AgingResult
+from src.core.receivable_bills import money
 from src.core.temporary_transfers import TRANSFER_COLUMNS
 from src.core.往来转移识别 import NAMES as CONTINUITY_NAMES
 
@@ -44,7 +45,7 @@ class ReportGenerator:
                 self._highlight_remarks(plan)
 
         make_excel(self.build_frames(aging_results, config), output_path,
-                   postprocess=finish_layout)
+                   postprocess=finish_layout, allow_formulas=False)
 
     def build_frames(self, aging_results: list[AgingResult], config: dict):
         """结果页只有最终账龄；其他页保存计算依据，不再输出并列账龄。"""
@@ -63,6 +64,15 @@ class ReportGenerator:
             records=config.get(key,[])
             frame=pd.DataFrame(records,columns=columns)
             if key=='transfer_records':
+                missing = defaultdict(int)
+                for item in config.get('continuity_records', ()):
+                    if item['状态'] == '原款批次待核实':
+                        missing[item['转出行'], item['转入行']] += money(item['承接金额'])
+                if missing:
+                    unconfirmed = [missing[record['_转出行'], record['_转入行']] for record in records]
+                    frame['待核实金额'] = [amount / 100 for amount in unconfirmed]
+                    frame['承接金额'] = [(money(value) - pending) / 100
+                                         for value, pending in zip(frame['承接金额'], unconfirmed)]
                 frame=frame.rename(columns={'暂估日期':'暂估侧记账日期','正式日期':'正式侧记账日期'})
             sheets.append((title,frame))
         for title,key in [('计算用期初','opening_source'),('计算用序时账','journal_source')]:
@@ -111,24 +121,31 @@ class ReportGenerator:
 
         final, locations = balances(results)
         before, _ = balances(raw_results)
-        reversed_events = {item['冲回原事项'] for item in records if item['冲回原事项']}
+        reversed_cents = defaultdict(int)
+        for item in records:
+            if item['冲回原事项'] and item['状态'] == '已冲回':
+                key = item['冲回原事项'], item['原批次编号']
+                reversed_cents[key] += round(item['承接金额'] * 100)
         rows = []
         for key, item in history.items():
             original = item.pop('承接金额')
             remaining = final[key]
+            settled = consumed.get(key, 0)
+            reversed_amount = reversed_cents[key]
+            offset = before[key] - remaining
             status = item['状态']
+            unconfirmed = original if status == '原款批次待核实' else 0
             if remaining:
                 status = '期末仍在账' if remaining == round(original * 100) else '部分在账'
-            elif before[key]:
-                status = '对抵后无列示'
-            elif status not in ('转入记账日未到', '已冲回'):
-                if key[0] in reversed_events:
-                    status = '已冲回'
-                elif consumed.get(key):
-                    status = '已核销'
-                else:
-                    status = '期末无在账批次'
-            rows.append({**item, '历史承接发生额': original, '期末在账金额': remaining / 100,
+            elif status not in ('转入记账日未到', '已冲回', '原款批次待核实'):
+                reasons = [label for label, amount in (
+                    ('已核销', settled), ('已冲回', reversed_amount), ('对抵后无列示', offset)
+                ) if amount]
+                status = '、'.join(reasons) or '期末无在账批次'
+            rows.append({**item, '历史承接发生额': original - unconfirmed, '待核实金额': unconfirmed,
+                         '期末在账金额': remaining / 100,
+                         '已核销金额': settled / 100, '已冲回金额': reversed_amount / 100,
+                         '期末对抵金额': offset / 100,
                          '期末列示分户': '；'.join(sorted(locations[key])), '期末状态': status})
         return pd.DataFrame(rows)
 
@@ -177,7 +194,7 @@ class ReportGenerator:
             if r.closing_balance < -.005 or abs(r.negative_balance)>.005:
                 raise ValueError('反向余额须先经统一计算流程自动重分类后再导出')
             if abs(r.closing_balance)<.005:continue
-            if abs(sum(r.bucket_totals)-r.closing_balance)>.01:
+            if sum(money(amount) for amount in r.bucket_totals) != money(r.closing_balance):
                 raise ValueError('最终账龄分档与期末余额不一致')
             rows.append([r.subject_code,r.subject_name,r.detail_name,*r.bucket_totals,r.closing_balance,'资产' if r.direction=='debit' else '负债',remarks.get((r.subject_name,r.detail_name),'')])
         # 资产与负债分别汇总，避免相加形成无业务含义的一个总数。

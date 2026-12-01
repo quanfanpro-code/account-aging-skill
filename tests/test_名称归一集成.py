@@ -74,6 +74,48 @@ def test_物料占位可逐行按真实往来方向处理而非跨方向混用()
     assert list(result['journal']['明细名称'])==['柏油未列明客户','柏油未列明供应商']
 
 
+def test_整列空白时可以依据摘要逐行补名():
+    opening, journal = inputs([float('nan')])
+    result = normalize_accounts(opening, journal, {'normalization_row_decisions': [
+        {'source': 'journal', 'rows': [2], 'canonical': '客户甲', 'basis': '核对原摘要确认客户甲'}]})
+    assert result['journal'].at[0, '明细名称'] == '客户甲'
+    assert pd.isna(result['journal'].at[0, '原始往来单位'])
+    assert result['changes'][0]['归一依据'] == '核对原摘要确认客户甲'
+
+
+@pytest.mark.parametrize('mode', ['按名称', '逐行'])
+def test_已确认独立的两户出现共同简称须先核实且可以继续计算(tmp_path, mode):
+    from scripts.计算往来账龄 import execute
+
+    a, b, short = 'YF0001_成都示例有限公司', 'YF0002_成都示例有限公司', '成都示例有限公司'
+    _, journal = inputs([a, b, short])
+    source, output = tmp_path / '原账.xlsx', tmp_path / '结果.xlsx'
+    journal.to_excel(source, index=False)
+    config = {'input': str(source), 'output': str(output), 'cutoffs': ['2025-12-31'],
+              'zero_opening': True, 'include_receivable_bills': False,
+              'normalization_decisions': [{'names': [a, b], 'canonical': None, 'basis': '已核实这两户分别核算'}]}
+    preview = execute(config, inspect_only=True)
+    assert preview['status'] == 'needs_name_evidence'
+    assert {frozenset(item['名称']) for item in preview['名称核查']} == {
+        frozenset([a, short]), frozenset([b, short])}
+    if mode == '按名称':
+        config['normalization_decisions'].append({'names': [a, short], 'canonical': a, 'basis': '合同明确归第一户'})
+    else:
+        config['normalization_row_decisions'] = [
+            {'source': 'journal', 'rows': [4], 'canonical': a, 'basis': '第4行合同明确归第一户'}]
+    assert execute(config, inspect_only=True)['status'] == 'ready'
+    assert execute(config)['status'] == 'complete'
+    book = load_workbook(output, read_only=True, data_only=True)
+    try:
+        rows = iter(book['账龄计算结果'].values)
+        header = next(rows)
+        balances = {r[header.index('明细名称')]: r[header.index('期末余额')] for r in rows
+                    if r[header.index('科目名称')] == '应收账款'}
+        assert balances[a] == 200 and sorted(balances.values()) == [100, 200]
+    finally:
+        book.close()
+
+
 def test_候选过多先汇报范围而不落盘():
     o,j=inputs([f'上海示例名称{i:02d}有限公司' for i in range(12)])
     result=normalize_accounts(o,j,{})

@@ -93,3 +93,88 @@ def test_自包含目录搬移后仍可调用不依赖原项目(tmp_path):
     assert result.returncode==0,result.stderr
     assert json.loads(result.stdout)['status']=='complete'
     assert Path(config['output']).is_file()
+
+
+@pytest.mark.parametrize('字段', ['账套', '核算组织', '币种'])
+def test_不同账簿或币种的期初和发生额不能合并(tmp_path, 字段):
+    config = inputs(tmp_path)
+    journal = pd.read_excel(config['input'], engine='openpyxl').iloc[:1].copy()
+    journal[字段] = '甲'
+    opening = pd.DataFrame([{'科目编码': '1122', '科目名称': '应收账款',
+        '明细名称': '单位甲', '借方余额': 200, '贷方余额': 0, 字段: '乙'}])
+    with pd.ExcelWriter(config['input']) as writer:
+        journal.to_excel(writer, sheet_name='序时账', index=False)
+        opening.to_excel(writer, sheet_name='期初', index=False)
+    config.update(opening_sheet='期初', zero_opening=False, include_receivable_bills=False)
+    with pytest.raises(ValueError, match=字段):
+        module.execute(config, inspect_only=True)
+
+
+def test_原账文本编号前导零和紧凑日期完整保留(tmp_path):
+    config = inputs(tmp_path)
+    journal = pd.read_excel(config['input'], engine='openpyxl').iloc[:2].copy()
+    journal['日期'] = [20230101, 20251201]
+    journal['票据号'] = ['001', '1']
+    journal['凭证号'] = ['001', '1']
+    journal.to_excel(config['input'], sheet_name='序时账', index=False)
+    _, _, loaded = module.load_inputs(config)
+    assert loaded['日期'].dt.date.tolist() == [date(2023, 1, 1), date(2025, 12, 1)]
+    assert loaded['票据号'].tolist() == ['001', '1']
+    assert loaded['凭证号'].tolist() == ['001', '1']
+
+
+def test_采用现成名称时相似主体分别保留(tmp_path):
+    config = inputs(tmp_path)
+    journal = pd.read_excel(config['input'], engine='openpyxl').iloc[:2].copy()
+    journal['明细名称'] = ['成都博立叶光学仪器有限公司', '成都傅立叶光学仪器有限公司']
+    journal.to_excel(config['input'], sheet_name='序时账', index=False)
+    config.update(normalize_names=False)
+    preview = module.execute(config, inspect_only=True)
+    assert preview['status'] == 'ready'
+    assert preview['计算预览'][0]['最终分户数'] == 2
+
+
+def test_本期预览不受以后才出现的暂估科目影响(tmp_path):
+    config = inputs(tmp_path)
+    journal = pd.read_excel(config['input'], engine='openpyxl').iloc[:2].copy()
+    journal.loc[journal.index[1], ['日期','科目编码','科目名称']] = [pd.Timestamp('2026-01-10'), 2202, '应付账款-暂估']
+    journal.to_excel(config['input'], sheet_name='序时账', index=False)
+    config.update(cutoffs=['2024-12-31'], normalize_names=False)
+    outcome = module.execute(config, inspect_only=True)
+    assert outcome['status'] == 'ready'
+    assert outcome['计算预览'][0]['借方余额'] == 100
+
+
+def test_模型复核跨凭证按实际看过的两张凭证统计(tmp_path):
+    from tests.test_统一连续计龄 import 台账, 原日, 转移日
+    journal = 台账(
+        (2, 原日, '初', '1122', '应收账款', '甲', 100, 0, ''),
+        (3, 转移日, '记20', '1122', '应收账款', '甲', 0, 100, ''),
+        (4, date(2025, 7, 1), '记30', '1221', '其他应收款', '乙', 100, 0, ''),
+    )
+    journal['业务单号'] = ['', '关联8', '关联8']
+    config = inputs(tmp_path)
+    journal.to_excel(config['input'], sheet_name='序时账', index=False)
+    config.update(cutoffs=['2025-09-30', '2025-12-31'], normalize_names=False, include_receivable_bills=False)
+    queue = module.execute(config, inspect_only=True)['转移待复核']
+    assert len(queue) == 1
+    config['transfer_review_notes'] = {queue[0]['候选编号']: {'决定来源': '模型复核', '依据': '已查两张凭证，缺少转让协议'}}
+    overview = module.execute(config, inspect_only=True)
+    assert overview['转移统计']['模型实际复核组数'] == 2
+    assert overview['转移统计']['模型实际复核原账行数'] == 2
+    assert overview['转移统计']['跨截止日复用次数'] == 1
+
+
+def test_导出期间其他任务保存的同名文件保留原样(tmp_path, monkeypatch):
+    config = inputs(tmp_path)
+    output = Path(config['output'])
+    original = module.make_excel
+
+    def 同时另存(*args, **kwargs):
+        output.write_bytes(b'previously saved')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'make_excel', 同时另存)
+    with pytest.raises(ValueError, match='已存在'):
+        module.execute(config)
+    assert output.read_bytes() == b'previously saved'

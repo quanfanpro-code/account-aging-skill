@@ -108,6 +108,35 @@ def test_冲回不得改挂第三方():
         计算(分录, [决定(3, 4, 100, 事项编号='原转01'), 决定(5, 6, 100, 冲回原事项编号='原转01')])
 
 
+@pytest.mark.parametrize('首笔,次笔', [(40, 60), (50, 50)])
+def test_同对分录允许分别指定两笔原款(首笔, 次笔):
+    分录 = 台账(
+        (2, 原日, '初1', '1122', '应收账款', '甲', 80, 0, ''),
+        (3, 原日.replace(month=7), '初2', '1122', '应收账款', '甲', 60, 0, ''),
+        (4, 转移日, '转', '1122', '应收账款', '甲', 0, 100, ''),
+        (5, 转移日, '转', '1122', '应收账款', '乙', 100, 0, ''),
+    )
+    flow, results = 计算(分录, [决定(4, 5, 首笔, 原批次来源='分录:2:1'),
+                              决定(4, 5, 次笔, 原批次来源='分录:3:1')])
+    assert len({r['事项编号'] for r in flow.continuity_records}) == 2
+    assert {r['事项编号'] for r in flow.transfer_review['本地确认']} == {r['事项编号'] for r in flow.continuity_records}
+    assert {e.source_date: e.amount for e in results['乙', '应收账款'].entries} == {
+        原日: 首笔, 原日.replace(month=7): 次笔}
+
+
+def test_无凭证号同日另有收款且顺序不明需要核实():
+    分录 = 台账(
+        (2, 原日, '初1', '1122', '应收账款', '甲', 50, 0, ''),
+        (3, 原日.replace(month=7), '初2', '1122', '应收账款', '甲', 100, 0, ''),
+        (4, 转移日, '', '1122', '应收账款', '甲', 0, 50, '收到货款'),
+        (5, 转移日, '', '1122', '应收账款', '甲', 0, 100, ''),
+        (6, 转移日, '', '1122', '应收账款', '乙', 100, 0, ''),
+    )
+    flow, _ = 计算(分录, [决定(5, 6, 100)])
+    assert not flow.continuity_records
+    assert any('顺序' in item['待核实原因'] for item in flow.transfer_review['待核实'])
+
+
 @pytest.mark.parametrize('方向', ['借方', '贷方'])
 def test_八类在同一笔权利义务下可作来源或目标(方向):
     from src.core.current_accounts import ACCOUNT_RULES

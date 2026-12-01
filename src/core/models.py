@@ -19,6 +19,7 @@ class AgingEntry:
     bill_transfer_note: str = ""  # 应收与票据之间转科目时保留的连续计龄路径
     continuity_parts: tuple[tuple[int, tuple[str, ...]], ...] = ()  # 以分记录同源批次的各段及承接链
     continuity_origin: str = ""  # 跨单位、科目和报告追溯采用的原批次编号
+    continuity_pending: tuple[str, ...] = ()  # 随尚存余额传递的待核实事项
 
 
 @dataclass

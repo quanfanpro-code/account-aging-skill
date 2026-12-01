@@ -8,7 +8,7 @@ from src.core.orchestrator import AgingOrchestrator
 from src.core.fifo_engine import FIFOEngine
 from src.core.temporary_transfers import identify_temporary,mark_transfers
 from src.core.receivable_bills import ReceivableBillEngine, money
-from src.core.连续计龄 import ContinuityLedger, after_consuming, planned_bills, temporary_moves
+from src.core.连续计龄 import ContinuityLedger, after_consuming, is_temporary_reduction, planned_bills, temporary_moves
 from src.core.往来转移识别 import postings, review_transfers
 
 PAIRS=(('应收账款','预收账款'),('预付账款','应付账款'),('其他应收款','其他应付款'),('合同资产','合同负债'))
@@ -23,11 +23,21 @@ class AgingWorkflow:
         self.last_warnings=[];self.last_stats={};self.last_direction_log=[];self.transfer_records=[]
 
     @staticmethod
-    def preflight(opening,journal):return detect(opening,journal)
+    def preflight(opening, journal, cutoff=None):
+        if cutoff is not None and not journal.empty:
+            dates = pd.to_datetime(journal['日期'], format='mixed', errors='raise')
+            journal = journal.loc[dates.dt.date <= cutoff]
+        # 所有分户共用一套期初。混入其他账套或币种会把不同账上的同名客户合并。
+        for field in ('账套', '核算组织', '币种'):
+            values = {label for table in (opening, journal) if field in table
+                      for value in table[field].dropna().unique() if (label := text(value))}
+            if len(values) > 1:
+                raise ValueError(f'期初与序时账含多个{field}（{"、".join(sorted(values))}），请按相同口径分别计算')
+        return detect(opening, journal)
 
     def run(self,opening,journal,*,temporary_assignments=None,name_decisions=None,include_receivable_bills=False,bill_decisions=None,transfer_decisions=None):
         temporary_assignments=temporary_assignments or {};name_decisions=name_decisions or {}
-        pending=self.preflight(opening,journal)
+        pending=self.preflight(opening,journal,self.cutoff_date)
         for item in pending.temporary:
             if item.code not in temporary_assignments:raise ValueError(f'暂估科目 {item.code} {item.name} 尚未确认归属')
             if temporary_assignments[item.code] is not None and temporary_assignments[item.code] not in CATEGORIES:raise ValueError('暂估归属必须选择正常往来科目')
@@ -48,7 +58,7 @@ class AgingWorkflow:
             selected['_原科目名称']=selected.get('原科目名称',selected['_原科目名称'])
             selected['_是否暂估']=[bool(temporary_account_name(r['科目名称'],r['科目编码'])) for _,r in selected.iterrows()]
             selected[CATEGORY_COLUMN] = [
-                temporary_assignments[temporary_account_scope(code, name)] if temporary else category
+                temporary_assignments.get(temporary_account_scope(code, name)) if temporary else category
                 for code, name, temporary, category in zip(selected['科目编码'], selected['科目名称'],
                                                            selected['_是否暂估'], selected[CATEGORY_COLUMN])
             ]
@@ -76,11 +86,13 @@ class AgingWorkflow:
         reserved = defaultdict(int)
         ticket_links = []
         active = {link.source.key for link in temporary}
+        active.update(row.key for row in rows if row.day <= self.cutoff_date and is_temporary_reduction(row))
         self.bill_transfer_records = []
         self.bill_policy_records = []
         if include_receivable_bills:
-            planner = ReceivableBillEngine(self.cutoff_date, self.buckets)
-            ticket_links = planned_bills(planner, self.journal_input, indexed, bill_decisions)
+            planner = ReceivableBillEngine(self.cutoff_date, self.buckets, opening_date=self.opening_date,
+                                           opening_aging_columns=self.opening_aging_columns)
+            ticket_links = planned_bills(planner, self.opening_input, self.journal_input, indexed, bill_decisions)
             self.bill_policy_records = planner.policy_records
             for item in self.bill_policy_records:
                 reserved[item['转出行'], -1] += money(item['金额'])
@@ -92,8 +104,6 @@ class AgingWorkflow:
             self.opening_input, rows, cutoff=self.cutoff_date, decisions=transfer_decisions,
             reserved=reserved, raw_journal=journal,
         )
-        if links and len({row.scope for row in rows if any(row.scope)}) > 1:
-            raise ValueError('承接计算须按同一账套、核算组织和本位币提供账表')
         for link in links:
             active.add(link.source.key)
             active.add(link.target.key)
@@ -106,7 +116,8 @@ class AgingWorkflow:
                                  opening_aging_columns=self.opening_aging_columns, on_progress=self.on_progress)
         source = orch.run(outside_replay(self.opening_input), outside_replay(self.journal_input))
         ledger = ContinuityLedger(self.cutoff_date, self.buckets, self.opening_date, self.opening_aging_columns)
-        source += ledger.run(self.opening_input, rows, [*ticket_links, *links], temporary, active)
+        source += ledger.run(self.opening_input, rows, [*ticket_links, *links], temporary, active,
+                             pending=[*self.transfer_review['待核实'], *self.transfer_review['模型复核']])
         self.continuity_records = ledger.records
         self.continuity_consumed = ledger.consumed
         self.bill_transfer_records = ledger.bill_records
@@ -133,12 +144,14 @@ class AgingWorkflow:
                 opening_buckets=[-x for x in r.opening_bucket_totals] if r.opening_balance<0 and r.opening_bucket_totals else None
                 ranges=[k for k in sorted(self.opening_aging_columns)] if opening_buckets else None
                 converted=engine.calculate(code,target,r.detail_name,-r.opening_balance,transactions,opening_buckets=opening_buckets,opening_date=self.opening_date,opening_bucket_ranges=ranges)
-            if abs(converted.closing_balance+r.closing_balance)>.01:raise ValueError('重分类金额不平衡')
+            if money(converted.closing_balance) != -money(r.closing_balance):raise ValueError('重分类金额不平衡')
             # 来源随每笔余额层保留，合并和对抵后仍能区分普通款项与重分类转入款项。
             converted.entries=[replace(e,reclassified_from=r.subject_name,reclassification_total=round(-r.closing_balance,2)) for e in converted.entries]
             positive.append(converted)
             self.reclassification_records.append({'单位':r.detail_name,'原科目':r.subject_name,'原余额':round(r.closing_balance,2),'转入科目':target,'重分类金额':round(converted.closing_balance,2),'说明':'按转入科目的借贷性质重新追溯发生额计算账龄'})
-        return self._offset(positive)
+        final = self._offset(positive)
+        ledger.mark_pending_results(final)
+        return final
 
     def _offset(self,results):
         grouped=defaultdict(list);self.offset_records=[];final=[]
@@ -163,6 +176,6 @@ class AgingWorkflow:
                 entries[index]=after_consuming(e,consumed) if e.continuity_parts else replace(e,amount=e.amount-consumed);remaining-=consumed
             entries=[e for e in entries if e.amount>.000000001]
             buckets=[sum(e.amount for e in entries if e.bucket_index==i) for i in range(len(self.buckets))]
-            if abs(sum(buckets)-abs(net))>.01:raise ValueError(f'{unit} 最终账龄分档不平衡')
+            if money(sum(buckets)) != abs(money(net)):raise ValueError(f'{unit} 最终账龄分档不平衡')
             final.append(replace(first,entries=entries,bucket_totals=buckets,negative_balance=0,closing_balance=abs(net)))
         return final

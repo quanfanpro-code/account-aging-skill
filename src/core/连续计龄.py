@@ -2,10 +2,12 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import timedelta
+import re
 
 from src.core.fifo_engine import FIFOEngine
 from src.core.models import AgingEntry, AgingResult
 from src.core.receivable_bills import money, text
+from src.core.temporary_transfers import PAYMENT_OR_RETURN
 from src.core.往来转移识别 import (
     BILL, NAMES, NORMAL, TEMPORARY, Transfer,
 )
@@ -19,6 +21,13 @@ class Lot:
     path: tuple[str, ...] = ()
     bill: str = ''
     temporary: bool = False
+    pending: tuple[str, ...] = ()
+
+
+def is_temporary_reduction(row):
+    return (bool(row.row.get('_是否暂估', False)) and row.amount(-NORMAL[row.code]) > 0
+            and not PAYMENT_OR_RETURN.search(row.memo)
+            and bool(re.search(r'红冲|冲回|冲减|冲估|冲销|冲暂估|转(?:入)?正式', row.memo)))
 
 
 def after_consuming(entry, amount):
@@ -45,6 +54,8 @@ class ContinuityLedger:
         self.bill_records = []
         self.issues = []
         self.consumed = defaultdict(int)
+        self.pending_items = {}
+        self.pending_by_row = defaultdict(set)
 
     @staticmethod
     def _eligible(lot, bill='', prior='', origin=''):
@@ -53,9 +64,10 @@ class ContinuityLedger:
                 and (not origin or origin in (lot.entry.source, str(lot.entry.source_date),
                                               ':'.join(map(str, lot.key)))))
 
-    def _take(self, queue, cents, *, bill='', prior='', origin='', strict=False, temporary=False):
-        candidates = sorted((lot for lot in queue if self._eligible(lot, bill, prior, origin)),
-                            key=lambda lot: (temporary and lot.temporary, lot.entry.days), reverse=True)
+    def _take(self, queue, cents, *, bill='', prior='', origin='', strict=False, temporary=None):
+        candidates = sorted((lot for lot in queue if self._eligible(lot, bill, prior, origin)
+                             and (temporary is None or lot.temporary == temporary)),
+                            key=lambda lot: lot.entry.days, reverse=True)
         if strict and sum(lot.cents for lot in candidates) < cents:
             return [], cents
         pieces = []
@@ -94,7 +106,7 @@ class ContinuityLedger:
                 continue
             normal_sign = NORMAL[key[1]]
             direction = 1 if raw > 0 else -1
-            effective = self.opening_date or (earliest[key] - timedelta(days=1) if key in earliest else self.cutoff)
+            effective = self.opening_date or (earliest[key] - timedelta(days=1) if key in earliest else None)
             opening_buckets = None
             if ranges and self.opening_date:
                 signed = [money(row.get(self.opening_columns[part])) for part in ranges]
@@ -147,48 +159,61 @@ class ContinuityLedger:
         if move.reversal:
             affected.update(key for (key, _), queue in self.lots.items()
                             if any(move.reversal in lot.path for lot in queue))
-        self.issues.append({'候选编号': move.id, '原账分录': [move.source.display(), move.target.display()],
-                            '涉及分户': [list(key) for key in sorted(affected)], '待核实原因': reason})
+        item = {'候选编号': move.id, '原账分录': [move.source.display(), move.target.display()],
+                '涉及分户': [list(key) for key in sorted(affected)], '待核实原因': reason}
+        self.issues.append(item)
+        self._track_pending(item)
+
+    def _track_pending(self, item):
+        identifier = item['候选编号']
+        self.pending_items[identifier] = item
+        for row in item['原账分录']:
+            self.pending_by_row[row['原账行号']].add(identifier)
+
+    def mark_pending_results(self, results):
+        for result in results:
+            key = [result.detail_name, result.subject_code]
+            for entry in result.entries:
+                for identifier in entry.continuity_pending:
+                    accounts = self.pending_items[identifier]['涉及分户']
+                    if key not in accounts:
+                        accounts.append(key)
 
     def _ordinary(self, row, side, cents):
         if cents <= 0:
             return
         ticket = row.code == '1121'
-        taken, left = self._take(self.lots[row.key, -side], cents,
-                             bill=row.bill if ticket and side < 0 else '',
-                             strict=bool(ticket and side < 0 and row.bill))
+        queue = self.lots[row.key, -side]
+        if side == -NORMAL[row.code] and is_temporary_reduction(row):
+            removed, cents = self._take(queue, cents, temporary=True)
+            self._record_consumption(removed)
+            if not cents:
+                return
+            item = {'候选编号': f'暂估冲回:{row.id}', '原账分录': [row.display()],
+                    '涉及分户': [list(row.key)], '待核实原因': '冲回额超过可识别的暂估余额，须核对原批次'}
+            self.issues.append(item)
+            self._track_pending(item)
+        taken, left = self._take(queue, cents, bill=row.bill if ticket and side < 0 else '',
+                                 strict=bool(ticket and side < 0 and row.bill))
         self._record_consumption(taken)
         if left and ticket and side < 0 and row.bill:
             raise ValueError(f'{row.unit}/{row.bill} 指定票据余额不足，无法核销')
+        pending = self.pending_by_row.get(row.id, ())
+        if pending:
+            for lot in self.lots[row.key, -side]:
+                lot.pending = tuple(sorted(set(lot.pending).union(pending)))
         if left:
             days = (self.cutoff - row.day).days
             entry = AgingEntry(row.day.isoformat(), row.day, 0, days, self.fifo._find_bucket(days))
             self.lots[row.key, side].append(Lot(('分录', row.id, side), entry, left, bill=row.bill,
-                                                temporary=bool(row.row.get('_是否暂估', False))))
+                                                temporary=bool(row.row.get('_是否暂估', False)),
+                                                pending=tuple(sorted(pending))))
 
-    def _tag_temporary(self, move):
-        queue = self.lots[move.source.key, move.side]
-        remaining = move.amount
-        additions = []
-        source_temporary = bool(move.source.row.get('_是否暂估', False))
-        for lot in sorted(queue, key=lambda item: item.entry.days, reverse=True):
-            if lot.temporary != source_temporary:
-                continue
-            if lot.entry.source_date and lot.entry.source_date > max(move.source.day, move.target.day):
-                continue
-            take = min(lot.cents, remaining)
-            if take:
-                self._record(move, take, lot)
-                lot.cents -= take
-                # 连续暂估链保留原来源，改为正式后退出暂估优先顺序。
-                additions.append(replace(lot, cents=take, path=(*lot.path, move.id),
-                                         temporary=bool(move.target.row.get('_是否暂估', False))))
-                remaining -= take
-            if not remaining:
-                break
-        queue[:] = [lot for lot in queue if lot.cents] + additions
-        if remaining:
-            self._record(move, remaining, status='承接后未留余额')
+    def _receive_temporary(self, move, pieces):
+        for lot in pieces:
+            self._record(move, lot.cents, lot)
+            self._add(move.target.key, move.side, replace(
+                lot, path=(*lot.path, move.id), temporary=bool(move.target.row.get('_是否暂估', False))))
 
     @staticmethod
     def _reliable_order(move, day_vouchers):
@@ -199,16 +224,22 @@ class ContinuityLedger:
                 return False
         return True
 
-    def run(self, opening, rows, moves, temporary, active):
+    def run(self, opening, rows, moves, temporary, active, *, pending=()):
+        for item in pending:
+            self._track_pending(item)
+        identifiers = [move.id for move in (*moves, *temporary)]
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError('四类承接的事项编号须唯一，请核对重复的事项编号')
         earliest = {}
         day_vouchers = defaultdict(set)
         active_rows = [row for row in rows if row.key in active and row.day <= self.cutoff]
         for row in active_rows:
             earliest.setdefault(row.key, row.day)
-            day_vouchers[row.key, row.day].add(row.group)
+            day_vouchers[row.key, row.day].add(row.review_group)
         opening_raw, opening_buckets = self._opening(opening, earliest, active)
         book_debits, book_credits = defaultdict(int), defaultdict(int)
-        departures, arrivals, temp_tags = defaultdict(list), defaultdict(list), defaultdict(list)
+        departures, arrivals = defaultdict(list), defaultdict(list)
+        temp_first, temp_last = defaultdict(list), defaultdict(list)
         occupied = defaultdict(int)
         in_transit = {}
 
@@ -217,17 +248,19 @@ class ContinuityLedger:
                 self._pending(move, '同日涉及多个凭证，先后顺序须核实')
                 continue
             first = move.source
-            if move.source.group == move.target.group and move.target.position < first.position:
+            same_voucher = move.source.review_group == move.target.review_group
+            if same_voucher and move.target.position < first.position:
                 first = move.target
             elif move.source.day == move.target.day and move.target.position < first.position:
                 self._pending(move, '转入行记录在转出行之前，须核实记账顺序')
                 continue
             departures[first.id].append(move)
-            arrival_row = first if move.source.group == move.target.group else move.target
+            arrival_row = first if same_voucher else move.target
             arrivals[arrival_row.id].append(move)
         for move in temporary:
-            last = max((move.source, move.target), key=lambda row: (row.day, row.position))
-            temp_tags[last.id].append(move)
+            first, last = sorted((move.source, move.target), key=lambda row: (row.day, row.position))
+            temp_first[first.id].append(move)
+            temp_last[last.id].append(move)
 
         for row in active_rows:
             book_debits[row.key] += money(row.row.get('借方金额'))
@@ -258,8 +291,28 @@ class ContinuityLedger:
                         entry = replace(entry, bill_transfer_note='；'.join(filter(None, [entry.bill_transfer_note, hop])))
                     self._add(move.target.key, move.side,
                               replace(lot, entry=entry, path=path, bill=move.target.bill))
-            for move in temp_tags[row.id]:
-                self._tag_temporary(move)
+            for move in temp_first[row.id]:
+                pieces, missing = self._take(self.lots[move.source.key, move.side], move.amount,
+                                             temporary=bool(move.source.row.get('_是否暂估', False)))
+                in_transit[move.id] = pieces
+                if missing:
+                    self._record(move, missing, status='原款批次待核实')
+                    self._pending(move, '暂估转科目涉及的原款余额不足，须核实付款或冲回去向')
+                if row.id == move.target.id and pieces:
+                    # 正式先入账：原日期转给正式款；暂时重复的账面额度留到实际冲估日扣回。
+                    self._receive_temporary(move, pieces)
+                    days = (self.cutoff - row.day).days
+                    entry = AgingEntry(row.day.isoformat(), row.day, 0, days, self.fifo._find_bucket(days))
+                    self._add(row.key, move.side, Lot(('待冲额度', move.id), entry, move.amount - missing,
+                                                      temporary=bool(move.source.row.get('_是否暂估', False))))
+            for move in temp_last[row.id]:
+                pieces = in_transit.pop(move.id, [])
+                if row.id == move.target.id:
+                    self._receive_temporary(move, pieces)
+                elif pieces:
+                    _, used = self._take(self.lots[row.key, move.side], sum(lot.cents for lot in pieces),
+                                         origin=f'待冲额度:{move.id}')
+                    self._ordinary(row, -move.side, used)
             for side in (NORMAL[row.code], -NORMAL[row.code]):
                 marked = money(row.row.get('_转科目借方' if side == 1 else '_转科目贷方'))
                 residual = row.amount(side) - marked - occupied[row.id, side]
@@ -277,14 +330,15 @@ class ContinuityLedger:
             for side in (normal_side, -normal_side):
                 by_origin = defaultdict(list)
                 for lot in self.lots[key, side]:
-                    by_origin[lot.key, lot.entry.bill_transfer_note].append(lot)
+                    by_origin[lot.key, lot.entry.bill_transfer_note, lot.pending].append(lot)
                 for group in by_origin.values():
                     cents = sum(lot.cents for lot in group)
                     entry = group[0].entry
                     trace = tuple((lot.cents, lot.path) for lot in group) if any(lot.path for lot in group) else ()
                     entries.append(replace(entry, amount=cents * side * normal_side / 100,
                                            bucket_index=entry.bucket_index if side == normal_side else -1,
-                                           continuity_parts=trace, continuity_origin=self._origin(group[0])))
+                                           continuity_parts=trace, continuity_origin=self._origin(group[0]),
+                                           continuity_pending=group[0].pending))
             debit, credit = book_debits[key], book_credits[key]
             balance = (opening_raw[key] + debit - credit) * normal_side
             if sum(money(entry.amount) for entry in entries) != balance:
@@ -308,11 +362,13 @@ def temporary_moves(records, rows):
     return result
 
 
-def planned_bills(planner, journal, indexed, decisions):
-    raw_rows = planner._rows(journal)
-    planner.all_rows = {row['id']: row for row in raw_rows}
-    rows = [row for row in raw_rows if row['day'] <= planner.cutoff_date]
-    links = planner._plan(rows, decisions)
-    return [Transfer(indexed[link['source']['id']], indexed[link['target']['id']], 1,
-                     link['amount'], BILL, link['basis'],
-                     f"票据:{link['source']['id']}:{link['target']['id']}") for link in links]
+def planned_bills(planner, opening, journal, indexed, decisions):
+    result = []
+    counts = defaultdict(int)
+    for link in planner.plan(opening, journal, decisions):
+        source, target = indexed[link['source']['id']], indexed[link['target']['id']]
+        base = f'票据:{source.id}:{target.id}'
+        counts[base] += 1
+        identifier = base if counts[base] == 1 else f'{base}:{counts[base]}'
+        result.append(Transfer(source, target, 1, link['amount'], BILL, link['basis'], identifier))
+    return result

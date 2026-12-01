@@ -156,8 +156,8 @@ class ReceivableBillEngine:
         _,remaining=self._take(self.negative[key],layer['amount'])
         if remaining: self.positive[key].append({**layer,'amount':remaining})
 
-    def run(self,opening,journal,*,decisions=None):
-        self.transfer_records=[]
+    def plan(self, opening, journal, decisions=None):
+        """两个计算入口共用期初核验及票据配对口径。"""
         self.policy_records=[]
         all_rows=self._rows(journal)
         self.all_rows={r['id']:r for r in all_rows}
@@ -166,24 +166,39 @@ class ReceivableBillEngine:
         if '币种' in opening:
             currencies.update(text(value) for value in opening['币种'] if text(value))
         if len(currencies)>1: raise ValueError('期初及序时账须统一本位币后计算')
-        links=self._plan(rows,decisions)
+        self.opening_rows = []
+        ranges = sorted(self.opening_aging_columns)
+        for row in opening.to_dict('records'):
+            code = text(row.get('科目编码'))[:4]
+            if code not in NAMES:
+                continue
+            unit = text(row.get('明细名称'))
+            if not unit or unit == '（未填明细）':
+                raise ValueError('应收及票据期初须明确结算客户')
+            amount = money(row.get('借方余额')) - money(row.get('贷方余额'))
+            values = None
+            if ranges and amount:
+                if self.opening_date is None:
+                    raise ValueError('有期初账龄分档时须提供期初日期')
+                cents = [money(row.get(self.opening_aging_columns[part])) for part in ranges]
+                if sum(cents) != amount:
+                    raise ValueError('期初分档与应收或票据期初余额不一致')
+                values = [value / 100 for value in cents]
+            self.opening_rows.append((row, unit, code, amount, values))
+        return self._plan(rows, decisions)
+
+    def run(self,opening,journal,*,decisions=None):
+        self.transfer_records=[]
+        links = self.plan(opening, journal, decisions)
+        rows = [row for row in self.all_rows.values() if row['day'] <= self.cutoff_date]
         self.positive=defaultdict(list)
         self.negative=defaultdict(list)
         stats=defaultdict(lambda:{'opening':0,'debit':0,'credit':0,'opening_buckets':[]})
-        for _,series in opening.iterrows():
-            row=series.to_dict();code=text(row.get('科目编码'))[:4]
-            if code not in NAMES: continue
-            unit=text(row.get('明细名称'))
-            if not unit or unit=='（未填明细）': raise ValueError('应收及票据期初须明确结算客户')
+        ranges = sorted(self.opening_aging_columns)
+        for row, unit, code, amount, bucket_values in self.opening_rows:
             key=(unit,code)
-            amount=money(row.get('借方余额',0))-money(row.get('贷方余额',0))
             stats[key]['opening']+=amount
-            bucket_values=None;ranges=None
-            if self.opening_aging_columns and amount:
-                if self.opening_date is None: raise ValueError('有期初账龄分档时须提供期初日期')
-                ranges=[k for k in sorted(self.opening_aging_columns)]
-                bucket_values=[float(row.get(self.opening_aging_columns[k],0) or 0) for k in ranges]
-                if money(sum(bucket_values))!=amount: raise ValueError('期初分档与应收或票据期初余额不一致')
+            if bucket_values:
                 stats[key]['opening_buckets'].append(bucket_values)
             effective_date=self.opening_date
             dates=[r['day'] for r in rows if (r['unit'],r['code'])==key]

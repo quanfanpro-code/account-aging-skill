@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from src.core.receivable_bills import ReceivableBillEngine, BillConfirmationRequired
+from src.core.workflow import AgingWorkflow
 
 BUCKETS=[(0,365),(365,730),(730,9999)]
 CUTOFF=date(2025,12,31)
@@ -21,6 +22,43 @@ def run(rows,**kwargs):
 def initial():
     return [[2,date(2023,1,1),'销售1','1122','应收账款','单位甲',200,0,'',''],
             [3,date(2025,1,1),'销售2','1122','应收账款','单位甲',100,0,'','']]
+
+
+def test_工作流同一收票分录分笔确认保留各自依据和不连续部分():
+    day = date(2025, 6, 1)
+    frame = journal(initial()[:1] + [
+        [3, day, '收票', '1122', '应收账款', '单位甲', 0, 100, '', ''],
+        [4, day, '收票', '1121', '应收票据', '单位甲', 100, 0, '银行承兑', '票一'],
+    ])
+    decisions = [{'转出行': 3, '转入行': 4, '金额': amount, '连续计龄': carry, '依据': basis}
+                 for amount, carry, basis in [(40, True, '结算清单甲'), (50, True, '结算清单乙'),
+                                              (10, False, '终止确认附件')]]
+    flow = AgingWorkflow(CUTOFF, BUCKETS)
+    results = flow.run(opening(), frame, include_receivable_bills=True, bill_decisions=decisions)
+    ticket = next(result for result in results if result.subject_name == '应收票据')
+    assert ticket.bucket_totals == [10, 0, 90]
+    assert {(item['依据'], item['承接金额']) for item in flow.continuity_records} == {
+        ('结算清单甲', 40), ('结算清单乙', 50)}
+
+
+@pytest.mark.parametrize('unit,aging,reason', [
+    ('', {}, '结算客户'),
+    ('单位甲', {(0, 365): '一年以内'}, '期初日期'),
+])
+def test_统一工作流沿用应收票据期初校验(unit, aging, reason):
+    balances = pd.DataFrame([['1121', '应收票据', unit, 100, 0, 100]],
+                            columns=['科目编码', '科目名称', '明细名称', '借方余额', '贷方余额', '一年以内'])
+    flow = AgingWorkflow(CUTOFF, BUCKETS, opening_aging_columns=aging)
+    with pytest.raises(ValueError, match=reason):
+        flow.run(balances, journal([]), include_receivable_bills=True)
+
+
+def test_只有票据期初且未提供日期时不虚构来源日期():
+    balances = pd.DataFrame([['1121', '应收票据', '单位甲', 100, 0]], columns=opening().columns)
+    flow = AgingWorkflow(CUTOFF, BUCKETS)
+    result, = flow.run(balances, journal([]), include_receivable_bills=True)
+    entry, = result.entries
+    assert (entry.source_date, entry.amount, entry.days) == (None, 100, 0)
 
 def test_商业承兑按原应收两批账龄承接且分别列示科目():
     engine,results=run(initial()+[

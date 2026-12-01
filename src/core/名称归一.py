@@ -36,6 +36,7 @@ def normalize_accounts(opening,journal,config):
     for kind,frame in frames.items():
         originals[kind]=frame['明细名称'].copy()
         if '原始往来单位' not in frame:frame['原始往来单位']=frame['明细名称']
+        frame['明细名称']=frame['明细名称'].astype(object)
         if '原账行号' not in frame:frame['原账行号']=range(2,len(frame)+2)
         mask=[]
         for _,row in frame.iterrows():
@@ -82,6 +83,7 @@ def normalize_accounts(opening,journal,config):
         if item.get('canonical') is not None and not text(item['canonical']):raise ValueError('规范名称不能为空')
         if item.get('canonical') is None:
             blocked.update(frozenset(pairing) for pairing in combinations(pair,2))
+    separate_decisions=blocked.copy()
     registry={}
     for item in config.get('normalization_registry',[]):
         name=text(item.get('name'))
@@ -119,18 +121,21 @@ def normalize_accounts(opening,journal,config):
     by_clean=defaultdict(list)
     for name in names:by_clean[clean(name)].append(name)
     ambiguous=[]
-    def known_id_count(group):
-        return len({text(registry[name].get('credit_code')) for name in group
-            if name in registry and text(registry[name].get('credit_code'))})
+    def has_distinct_entities(group):
+        roots={find(name) for name in group}
+        if len(roots)<2:return False
+        aliases=set().union(*(members[root] for root in roots))
+        codes={text(registry[name].get('credit_code')) for name in aliases if name in registry}
+        return len(codes-{''})>1 or any(pair<=aliases for pair in separate_decisions)
     for group in by_clean.values():
-        if known_id_count(group)>1:
-            ambiguous.extend((*pair,'同一简称或格式同时对应不同登记主体，须查清实际归属') for pair in combinations(group,2));continue
+        if has_distinct_entities(group):
+            ambiguous.extend((*pair,'同一简称或格式可能对应已确认不同的主体，须查清实际归属') for pair in combinations(group,2));continue
         for name in group[1:]:merge(group[0],name,'清洗后一致，或同一姓名的个人后缀差异')
     eligible=[name for name in names if not protected(clean(name))]
     classified=归一分档(eligible)
     for canonical,group in classified['自动归一'].items():
-        if known_id_count(group)>1:
-            ambiguous.extend((*pair,'同一简称或格式同时对应不同登记主体，须查清实际归属') for pair in combinations(group,2));continue
+        if has_distinct_entities(group):
+            ambiguous.extend((*pair,'同一简称或格式可能对应已确认不同的主体，须查清实际归属') for pair in combinations(group,2));continue
         for name in group[1:]:merge(group[0],name,'名称清洗、公司后缀或开头一致的简称包含规则')
     pending=[];seen=set()
     for a,b,reason in [*classified['候选'],*ambiguous]:

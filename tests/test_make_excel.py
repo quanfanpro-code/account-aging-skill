@@ -33,3 +33,15 @@ def test_列类型推断_名称关键词优先():
     assert _infer_column_type("业务日期", pd.Series(["2025-01-01"])) == "date"
     assert _infer_column_type("科目编码", pd.Series(["1122", "2202"])) == "text"
     assert _infer_column_type("账龄天数", pd.Series([30, 90, 180])) == "number"
+
+
+def test_原账摘要以等号开头仍按原文写出(tmp_path):
+    from src.core.report import ReportGenerator
+    out = tmp_path / '摘要.xlsx'
+    generator = ReportGenerator()
+    generator.generate(out, [], {'buckets': [(0, 365)], 'journal_source': pd.DataFrame({'摘要': ['=1+2']})})
+    with out.open('rb') as stream:
+        workbook = load_workbook(stream)
+        cell = workbook['计算用序时账']['B2']
+        assert (cell.data_type, cell.value) == ('s', '=1+2')
+        workbook.close()

@@ -426,13 +426,13 @@ def _style_at(rules, row, col):
     return merged
 
 
-def _cell(ref, style_idx, value, sst):
+def _cell(ref, style_idx, value, sst, allow_formulas):
     attr = ' r="%s"' % ref
     if style_idx:
         attr += ' s="%d"' % style_idx
     if value is None:
         return "<c%s/>" % attr if style_idx else ""
-    if isinstance(value, str) and value.startswith("="):
+    if allow_formulas and isinstance(value, str) and value.startswith("="):
         return "<c%s><f>%s</f><v></v></c>" % (attr, _esc(value[1:]))
     if isinstance(value, str):
         return '<c%s t="s"><v>%d</v></c>' % (attr, sst.add(value))
@@ -486,6 +486,7 @@ def _sheet_xml(tp, sb, sst):
 
     p.append("<sheetData>")
     heights = tp.get("行高") or {}
+    allow_formulas = tp.get("允许公式", True)
     for r, values in enumerate(rows, 1):
         attr = '<row r="%d"' % r
         if r in heights:
@@ -501,7 +502,7 @@ def _sheet_xml(tp, sb, sst):
                 idx = sb.xf(merged)
             else:
                 idx = 0          # 交给列样式，不写属性
-            cell = _cell("%s%d" % (col_letter(c), r), idx, value, sst)
+            cell = _cell("%s%d" % (col_letter(c), r), idx, value, sst, allow_formulas)
             if cell:
                 cells.append(cell)
         p.append(attr + ">" + "".join(cells) + "</row>")
@@ -661,7 +662,7 @@ def _df_to_plan(name: str, df: pd.DataFrame) -> 表计划:
 # 主入口
 # ═══════════════════════════════════════════════════════════════════════════
 
-def make_excel(data, output_path: str, sheet_name: str = 'Sheet1', postprocess=None) -> str:
+def make_excel(data, output_path: str, sheet_name: str = 'Sheet1', postprocess=None, *, allow_formulas=True) -> str:
     """生成摩根系标准格式 Excel。
 
     参数
@@ -692,7 +693,9 @@ def make_excel(data, output_path: str, sheet_name: str = 'Sheet1', postprocess=N
         if hasattr(df, 'empty') and df.empty:
             # 空表也建 sheet 并写占位行，避免 sheet 静默消失（与汇总表"(无数据)"行为一致）
             df = pd.DataFrame([["（无数据）"]], columns=["提示"])
-        plans.append(_df_to_plan(name, df))
+        plan = _df_to_plan(name, df)
+        plan["允许公式"] = allow_formulas
+        plans.append(plan)
 
     if postprocess is not None:
         postprocess(plans)

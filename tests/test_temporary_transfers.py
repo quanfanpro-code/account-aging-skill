@@ -5,6 +5,34 @@ from src.core.workflow import AgingWorkflow
 from src.core.current_accounts import ACCOUNT_RULES
 from src.core.report import ReportGenerator
 
+def test_冲暂估和正式入账之间的付款只能核销当时仍在账的正式款():
+    old = date(2020, 1, 1)
+    j = journal([
+        [old, '2202', '应付账款', '材料厂', 0, 100, '暂估采购'],
+        [date(2023, 1, 1), '2202', '应付账款', '材料厂', 0, 100, '材料款'],
+        [date(2025, 1, 2), '2202', '应付账款', '材料厂', 100, 0, '冲回暂估'],
+        [date(2025, 1, 3), '2202', '应付账款', '材料厂', 100, 0, '银行付款'],
+        [date(2025, 1, 4), '2202', '应付账款', '材料厂', 0, 100, '收到发票正式入账'],
+    ])
+    f = flow()
+    result, = f.run(opening(), j)
+    assert [(entry.source_date, entry.amount) for entry in result.entries] == [(old, 100)]
+    assert [(item['原始日期'], item['承接金额']) for item in f.continuity_records] == [(old, 100)]
+
+def test_截止前已冲暂估且正式入账未到时保留其他正式款():
+    old = date(2020, 1, 1)
+    j = journal([
+        [old, '2202', '应付账款', '材料厂', 0, 100, '材料款'],
+        [date(2023, 1, 1), '2202', '应付账款', '材料厂', 0, 100, '暂估采购'],
+        [date(2025, 1, 2), '2202', '应付账款', '材料厂', 100, 0, '冲回暂估'],
+        [date(2025, 1, 4), '2202', '应付账款', '材料厂', 0, 100, '收到发票正式入账'],
+    ])
+    f = flow(date(2025, 1, 3))
+    result, = f.run(opening(), j)
+    assert [(entry.source_date, entry.amount) for entry in result.entries] == [(old, 100)]
+    assert not f.transfer_records
+
+
 def journal(rows):
     return pd.DataFrame(rows,columns=['日期','科目编码','科目名称','明细名称','借方金额','贷方金额','摘要'])
 

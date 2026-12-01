@@ -4,6 +4,78 @@ from scripts.计算往来账龄 import execute
 from tests.test_统一连续计龄 import 台账, 决定, 原日, 转移日
 
 
+def test_缺少暂估原款的部分保留待核实且不计历史承接(tmp_path):
+    book = 台账(
+        (2, 原日, '原1', '2202', '应付账款', '青川材料', 0, 60, '暂估采购'),
+        (3, 转移日, '冲1', '2202', '应付账款', '青川材料', 100, 0, '冲回暂估'),
+        (4, 转移日.replace(day=2), '票1', '2202', '应付账款', '青川材料', 0, 100, '正式入账'),
+    )
+    src, out = tmp_path / '暂估原账.xlsx', tmp_path / '暂估待核实.xlsx'
+    book.to_excel(src, index=False)
+    execute({'input': str(src), 'output': str(out), 'cutoffs': ['2025-12-31'],
+             'zero_opening': True, 'normalize_names': False})
+    workbook = load_workbook(out, read_only=True, data_only=True)
+    try:
+        rows = workbook['连续计龄明细'].values
+        header = next(rows)
+        items = [dict(zip(header, row)) for row in rows]
+        assert sum(item['历史承接发生额'] for item in items) == 60
+        pending, = [item for item in items if item['待核实金额']]
+        assert (pending['期末状态'], pending['待核实金额']) == ('原款批次待核实', 40)
+        assert all(pending[key] == 0 for key in ('期末在账金额', '已核销金额', '已冲回金额', '期末对抵金额'))
+        internal = workbook['内部转科目记录'].values
+        names = next(internal)
+        matched, = (dict(zip(names, row)) for row in internal)
+        assert (matched['承接金额'], matched['待核实金额']) == (60, 40)
+    finally:
+        workbook.close()
+
+
+def test_最终账龄分档差一分钱即拒绝导出():
+    import pytest
+    from src.core.models import AgingResult
+    from src.core.report import ReportGenerator
+
+    result = AgingResult('1122', '应收账款', '青川材料', 'debit', 0, 0.05, 0, 0.05,
+                         bucket_totals=[0.06])
+    with pytest.raises(ValueError, match='最终账龄分档'):
+        ReportGenerator().build_frames([result], {'buckets': [(0, 9999)]})
+
+
+def test_同一转移的两个原批次分别追踪收款冲回和对抵(tmp_path):
+    from datetime import date
+
+    book = 台账(
+        (2, date(2020, 1, 1), '原1', '1122', '应收账款', '青川材料', 60, 0, ''),
+        (3, date(2021, 1, 1), '原2', '1122', '应收账款', '青川材料', 40, 0, ''),
+        (4, date(2025, 1, 1), '转1', '1122', '应收账款', '青川材料', 0, 100, ''),
+        (5, date(2025, 1, 1), '转1', '1122', '应收账款', '浙北运输', 100, 0, ''),
+        (6, date(2025, 1, 2), '收1', '1122', '应收账款', '浙北运输', 0, 75, '银行收款'),
+        (7, date(2025, 1, 3), '冲1', '1122', '应收账款', '浙北运输', 0, 15, ''),
+        (8, date(2025, 1, 3), '冲1', '1122', '应收账款', '青川材料', 15, 0, ''),
+        (9, date(2025, 1, 4), '预1', '2203', '预收账款', '浙北运输', 0, 10, ''),
+    )
+    src, out = tmp_path / '收款冲回.xlsx', tmp_path / '期末去向.xlsx'
+    book.to_excel(src, index=False)
+    config = {'input': str(src), 'output': str(out), 'cutoffs': ['2025-12-31'],
+              'zero_opening': True, 'normalize_names': False,
+              'transfer_decisions': [决定(4, 5, 100, 事项编号='原转移'),
+                                     决定(7, 8, 15, 事项编号='部分冲回', 冲回原事项编号='原转移')]}
+    assert execute(config)['status'] == 'complete'
+    workbook = load_workbook(out, read_only=True, data_only=True)
+    try:
+        rows = workbook['连续计龄明细'].values
+        header = next(rows)
+        items = [dict(zip(header, row)) for row in rows]
+        original = {item['历史承接发生额']: item for item in items if item['事项编号'] == '原转移'}
+        assert original[60]['期末状态'] == '已核销'
+        assert [(original[amount]['已核销金额'], original[amount]['已冲回金额'],
+                 original[amount]['期末对抵金额'], original[amount]['期末在账金额'])
+                for amount in (60, 40)] == [(60, 0, 0, 0), (15, 15, 10, 0)]
+    finally:
+        workbook.close()
+
+
 def test_实际工作簿四类标注且同批余额只算一次(tmp_path):
     same = '宁波仓储'
     book = 台账(
@@ -38,6 +110,32 @@ def test_实际工作簿四类标注且同批余额只算一次(tmp_path):
         assert '应收账款与应收票据互转' in remarks['南山机械']
         assert '连续计龄明细' in workbook.sheetnames
         assert '票据口径确认' in workbook.sheetnames
+    finally:
+        workbook.close()
+
+
+def test_上游待核实批次转给第三户时工作簿同步提示预览(tmp_path):
+    book = 台账(
+        (2, 原日, '原1', '1122', '应收账款', '青川材料', 100, 0, ''),
+        (3, 转移日, '转1', '1122', '应收账款', '青川材料', 0, 100, ''),
+        (4, 转移日, '转1', '1122', '应收账款', '浙北运输', 100, 0, ''),
+        (5, 转移日.replace(day=2), '转2', '1122', '应收账款', '浙北运输', 0, 100, ''),
+        (6, 转移日.replace(day=2), '转2', '1122', '应收账款', '宁波仓储', 100, 0, ''),
+        (7, 原日, '原2', '1122', '应收账款', '南山机械', 60, 0, ''),
+    )
+    src, out = tmp_path / '上游待核实.xlsx', tmp_path / '下游列示.xlsx'
+    book.to_excel(src, index=False)
+    config = {'input': str(src), 'output': str(out), 'cutoffs': ['2025-12-31'],
+              'zero_opening': True, 'normalize_names': False,
+              'transfer_decisions': [决定(5, 6, 100)]}
+    execute(config)
+    workbook = load_workbook(out, read_only=True, data_only=True)
+    try:
+        rows = workbook['账龄计算结果'].values
+        head = next(rows)
+        notes = {row[head.index('明细名称')]: row[head.index('备注')] or '' for row in rows}
+        assert '【预览】' in notes['宁波仓储']
+        assert '【预览】' not in notes['南山机械']
     finally:
         workbook.close()
 

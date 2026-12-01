@@ -13,12 +13,13 @@ from src.core.receivable_bills import money, text
 NAMES = {code: name for name, code, _ in ACCOUNT_RULES} | {'1121': '应收票据'}
 NORMAL = {code: 1 if side == 'debit' else -1 for _, code, side in ACCOUNT_RULES} | {'1121': 1}
 UNCERTAIN = re.compile(r'拟转|未转|暂不转|撤销|冲回|退回|退款|代付|代收|收到.*款|银行.*[收付]')
-SETTLED = re.compile(r'^(?:实际)?(?:银行收款|银行付款|收到货款|支付货款|独立销售|销售新发生|退款|退货)(?:$|[，,；;。])')
+SETTLED = re.compile(r'(?:实际)?(?:银行收款|银行付款|收到货款|支付货款|独立销售|销售新发生|退款|退货)[。.]?')
 LINK = re.compile(r'(?P<name>关联凭证|引用凭证|原凭证)[：:号\s]*(?P<ref>[\w-]+)')
 CROSS_UNIT = '跨单位转移'
 CROSS_ACCOUNT = '同单位跨科目转移'
 TEMPORARY = '暂估转正式'
 BILL = '应收账款与应收票据互转'
+DOCUMENT_EVIDENCE = ('输入补充依据', '附件', '附件引用', '附件编号', '凭证附件', '原始凭证')
 
 
 def row_id(value, fallback):
@@ -65,6 +66,10 @@ class Posting:
         return self.scope, self.day, text(self.row.get('凭证字')), self.voucher
 
     @property
+    def review_group(self):
+        return self.group if self.voucher else (*self.group, self.id)
+
+    @property
     def memo(self):
         return text(self.row.get('摘要'))
 
@@ -81,12 +86,18 @@ class Posting:
         return self.debit if side == 1 else self.credit
 
     def display(self):
-        return {'原账行号': self.id, '日期': self.day.isoformat(), '凭证号': self.voucher,
+        details = {'原账行号': self.id, '日期': self.day.isoformat(), '凭证号': self.voucher,
                 '科目': NAMES[self.code], '单位': self.unit,
                 '原单位': text(self.row.get('原始往来单位')) or self.unit,
                 '辅助核算编码': self.identity_hint,
                 '借方金额': self.debit / 100, '贷方金额': self.credit / 100,
                 '摘要': self.memo}
+        for name in ('账套', '核算组织', '币种', '凭证字', '业务单号', '对方科目',
+                     '记账顺序', '过账序号', *DOCUMENT_EVIDENCE):
+            value = text(self.row.get(name))
+            if value:
+                details[name] = value
+        return details
 
 
 @dataclass(frozen=True)
@@ -173,9 +184,20 @@ def _identity_clash(rows):
 
 
 def _simple_evidence(source, target):
-    memo = {row.memo for row in (source, target) if row.memo}
+    memo = {row.memo.replace(' ', '').rstrip('。') for row in (source, target) if row.memo}
     if not memo or any(UNCERTAIN.search(value) for value in memo):
         return ''
+    # 摘要只能在其余凭证证据一致时单独作为确认依据。
+    if any(text(row.row.get(name)) for row in (source, target) for name in DOCUMENT_EVIDENCE):
+        return ''
+    refs = {text(row.row.get('业务单号')) for row in (source, target)} - {''}
+    if len(refs) > 1:
+        return ''
+    for row, other in ((source, target), (target, source)):
+        counter = text(row.row.get('对方科目'))
+        if counter and counter not in (other.code, NAMES[other.code]):
+            return ''
+    accepted_phrases = set()
     for old in {source.unit, text(source.row.get('原始往来单位'))} - {''}:
         for new in {target.unit, text(target.row.get('原始往来单位'))} - {''}:
             a, b = NAMES[source.code], NAMES[target.code]
@@ -187,8 +209,9 @@ def _simple_evidence(source, target):
                            f'将{old}的{a}转入{new}的{b}'}
             else:
                 phrases = {f'将{old}的{a}转入{new}的{b}', f'将{old}的{a}转至{new}的{b}'}
-            if any(value.replace(' ', '').rstrip('。') in phrases for value in memo):
-                return '原账摘要明确指出转出与转入，凭证两边唯一对应'
+            accepted_phrases.update(phrases)
+    if memo <= accepted_phrases:
+        return '原账摘要明确指出转出与转入，凭证两边唯一对应'
     return ''
 
 
@@ -200,15 +223,25 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
     roles = _role_amounts(rows, opening)
     accepted = []
     events_by_id = {}
+    generated_counts = defaultdict(int)
     reviewed = set()
     reviewed_rows = set()
+    reviewed_decisions = set()
     identified_groups = set()
+    extra_reviewed = []
+
+    def log_model_review(s, t, decision, decision_index):
+        reviewed.update((s.review_group, t.review_group))
+        reviewed_rows.update((s.id, t.id))
+        reviewed_decisions.add(f'往来决定:{decision_index}')
+        for row in decision.get('复核原账行', ()):
+            extra_reviewed.append((row, {s.review_group, t.review_group}))
 
     def room(row, side):
         marked = money(row.row.get('_转科目借方' if side == 1 else '_转科目贷方', 0))
         return row.amount(side) - marked - used[row.id, side]
 
-    def register(s, t, amount, basis, decision):
+    def register(s, t, amount, basis, decision, decision_index=None):
         if s.key == t.key or '1121' in (s.code, t.code) or BLANK_DETAIL in (s.unit, t.unit):
             raise ValueError('普通往来转移须有明确分户，且单位或八类科目至少变化一项')
         if s.scope != t.scope or s.day > t.day or not basis or amount <= 0:
@@ -220,7 +253,11 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         if len(sides) != 1:
             raise ValueError(f'原账行 {s.id} → {t.id} 使用额度不足、重复占用或借贷方向不明确')
         side = sides[0]
-        event_id = text(decision.get('事项编号')) or f'往来:{s.id}:{t.id}:{side}'
+        event_id = text(decision.get('事项编号'))
+        if not event_id:
+            base = f'往来:{s.id}:{t.id}:{side}'
+            generated_counts[base] += 1
+            event_id = base if generated_counts[base] == 1 else f'{base}:{generated_counts[base]}'
         if event_id in events_by_id:
             raise ValueError(f'往来转移事项编号重复：{event_id}')
         used[s.id, -side] += amount
@@ -232,13 +269,13 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         accepted.append(link)
         events_by_id[event_id] = link
         if text(decision.get('决定来源')) == '模型复核':
-            reviewed.add(s.group)
-            reviewed_rows.update((s.id, t.id))
+            log_model_review(s, t, decision, decision_index)
         else:
-            review['本地确认'].append({'转出行': s.id, '转入行': t.id, '金额': amount / 100, '依据': basis})
+            review['本地确认'].append({'事项编号': event_id, '转出行': s.id, '转入行': t.id,
+                                   '金额': amount / 100, '依据': basis})
         identified_groups.add(s.group)
 
-    for decision in decisions or ():
+    for decision_index, decision in enumerate(decisions or ()):
         sid, tid = decision['转出行'], decision['转入行']
         if sid not in rows_by_id or tid not in rows_by_id:
             raise ValueError(f'承接确认引用的原账行不存在：{sid} → {tid}')
@@ -255,11 +292,10 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
             used[t.id, sides[0]] += amount
             identified_groups.add(s.group)
             if text(decision.get('决定来源')) == '模型复核':
-                reviewed.add(s.group)
-                reviewed_rows.update((s.id, t.id))
-            review['本地排除'].append({'原账行号': str(s.id), '涉及原账行': str(t.id), '依据': basis})
+                log_model_review(s, t, decision, decision_index)
+            review['本地排除'].append({'原账行号': str(s.id), '涉及原账行': str(t.id), '金额': amount / 100, '依据': basis})
         else:
-            register(s, t, amount, basis, decision)
+            register(s, t, amount, basis, decision, decision_index)
 
     for link in accepted:
         if link.reversal:
@@ -270,18 +306,28 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
                 raise ValueError(f'{link.id} 冲回分录须返还原事项对应的原款，且入账时间、分户、额度须一致')
 
     counter_entries = defaultdict(list)
+    evidence_groups = {row.id: row.review_group for row in rows} if extra_reviewed else {}
     if raw_journal is not None and not raw_journal.empty:
         all_dates = pd.to_datetime(raw_journal['日期'], errors='coerce', format='mixed').dt.date.tolist()
         for position, (raw, day) in enumerate(zip(raw_journal.to_dict('records'), all_dates), start=2):
             subject = text(raw.get('科目名称'))
             voucher = text(raw.get('凭证号'))
-            if voucher and re.search(r'银行存款|库存现金|业务收入|营业收入|销售收入', subject):
+            original_id = row_id(raw.get('原账行号'), position)
+            if voucher and original_id not in rows_by_id:
                 key = context(raw), day, text(raw.get('凭证字')), voucher
-                counter_entries[key].append({'原账行号': row_id(raw.get('原账行号'), position),
+                if extra_reviewed:
+                    evidence_groups[original_id] = key
+                counter_entries[key].append({'原账行号': original_id,
                     '科目': subject, '摘要': text(raw.get('摘要')),
                     '借方金额': money(raw.get('借方金额')) / 100, '贷方金额': money(raw.get('贷方金额')) / 100})
 
+    for original_id, allowed_groups in extra_reviewed:
+        if evidence_groups.get(original_id) not in allowed_groups:
+            raise ValueError(f'补充复核原账行 {original_id} 不属于所核实的原凭证')
+        reviewed_rows.add(original_id)
+
     groups = defaultdict(list)
+    unnumbered = defaultdict(list)
     vouchers = defaultdict(list)
     explicit_refs = defaultdict(list)
     for row in rows:
@@ -290,6 +336,8 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         if row.voucher:
             groups[row.group].append(row)
             vouchers[row.scope, row.voucher].append(row)
+        elif row.day <= cutoff:
+            unnumbered[row.scope, row.day].append(row)
         reference = text(row.row.get('业务单号'))
         if reference:
             explicit_refs[row.scope, reference].append(row)
@@ -297,7 +345,8 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
             explicit_refs[row.scope, ref['ref']].append(row)
 
     def inspect(group, identifier, allow_auto):
-        relevant = [row for row in group if row.day <= cutoff and max(room(row, 1), room(row, -1)) > 0]
+        relevant = [row for row in group if (row.day <= cutoff or not allow_auto)
+                    and max(room(row, 1), room(row, -1)) > 0]
         if len(relevant) < 2:
             return
         candidates = defaultdict(lambda: ([], []))
@@ -307,13 +356,17 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
                 if room(row, side) <= 0:
                     continue
                 reduced, added = roles[row.id, side]
-                if reduced or side == -NORMAL[row.code]:
+                if row.day <= cutoff and (reduced or side == -NORMAL[row.code]):
                     candidates[-side][0].append(row)
                 if added or claimed:
                     candidates[side][1].append(row)
         pairs = []
         for side, (sources, targets) in candidates.items():
             if not sources or not targets:
+                continue
+            first_source = min(row.day for row in sources)
+            targets = [row for row in targets if row.day >= first_source]
+            if not targets:
                 continue
             target_keys = {row.key for row in targets}
             if (len(target_keys) == 1 and all(row.key in target_keys for row in sources)
@@ -326,8 +379,10 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         kept = []
         for row in relevant:
             counter = text(row.row.get('对方科目'))
-            if SETTLED.search(row.memo) and counter and re.search(r'银行|库存现金|收入', counter):
-                review['本地排除'].append({'原账行号': str(row.id), '依据': '摘要与对方科目证实为独立业务'})
+            if (SETTLED.fullmatch(row.memo) and re.search(r'银行|库存现金|收入', counter)
+                    and not any(name in counter for name in NAMES.values())):
+                review['本地排除'].append({'原账行号': str(row.id), '金额': max(room(row, 1), room(row, -1)) / 100,
+                                      '依据': '摘要与对方科目证实为独立业务'})
             else:
                 kept.append(row)
         keep_ids = {row.id for row in kept}
@@ -353,23 +408,40 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
                     return
         touch = {r.id: r for _, sources, targets in remaining for r in sources + targets}
         group_rows = sorted(touch.values(), key=lambda r: (r.day, r.position))
-        usable = identity_clash or bool(opposite) or any(row.memo or text(row.row.get('业务单号')) for row in group_rows)
+        usable = identity_clash or bool(opposite) or any(row.memo or any(
+            text(row.row.get(field)) for field in ('业务单号', '对方科目', *DOCUMENT_EVIDENCE)) for row in group_rows)
         item = {'候选编号': identifier, '原账分录': [row.display() for row in group_rows],
                 '相关非往来分录': opposite,
-                '涉及分户': [list(key) for key in sorted({row.key for row in group_rows})],
+                '原凭证组': list(dict.fromkeys(str(r.review_group) for r in group_rows)),
+                '涉及原账行': list(dict.fromkeys([r.id for r in group_rows] + [r['原账行号'] for r in opposite])),
+                '涉及分户': [list(key) for key in sorted({row.key for row in group_rows if row.day <= cutoff})],
                 '待核实原因': ('归一后的名称存在不同主体线索，须先核实名称关系' if identity_clash else
                                '需查原凭证关系' if usable else '仅有分录结构，缺少业务关联证据')}
+        if any(row.day > cutoff for row in group_rows):
+            item['待核实原因'] += '，关联转入记账日未到'
         review['模型复核' if usable else '待核实'].append(item)
+        return touch.keys()
 
     for group_key, group in groups.items():
         inspect(group, f"凭证:{group[0].day}:{group[0].voucher}:{group[0].id}", True)
+    covered = set()
+    seen_linked_rows = set()
     for key, group in explicit_refs.items():
         related = {r.id: r for r in group + vouchers.get(key, [])}
+        same_rows = frozenset(related)
+        if same_rows in seen_linked_rows:
+            continue
+        seen_linked_rows.add(same_rows)
         if len({r.group for r in related.values()}) > 1 or (related and not any(r.voucher for r in related.values())):
-            inspect(list(related.values()), f'引用:{key[-1]}:{min(map(str, related))}', False)
+            covered.update(inspect(list(related.values()), f'引用:{key[-1]}:{min(map(str, related))}', False) or ())
+    for (_, day), group in unnumbered.items():
+        unmatched = [row for row in group if row.id not in covered]
+        if len(unmatched) >= 2:
+            inspect(unmatched, f'无凭证号:{day}:{unmatched[0].id}', False)
 
     review['统计'] = {'候选组标识': {str(group) for group in identified_groups},
                     '模型复核组标识': {str(group) for group in reviewed},
+                     '模型决定标识': reviewed_decisions,
                     '模型复核原账行': reviewed_rows,
                     '本地筛选秒数': round(perf_counter() - started, 6)}
     return accepted, review
