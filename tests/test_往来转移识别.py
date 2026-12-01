@@ -3,7 +3,7 @@ from tests.test_统一连续计龄 import 台账, 期初, 原日, 转移日, 截
 from tests.test_统一连续计龄 import 计算
 
 
-def test_空白也列候选且额度允许拆分():
+def test_只有借贷结构按日常业务计算但允许明确指定拆分():
     分录 = 台账(
         (2, 原日, '初01', '1122', '应收账款', '甲方公司', 100, 0, ''),
         (3, 转移日, '转01', '1122', '应收账款', '甲方公司', 0, 100, ''),
@@ -12,7 +12,8 @@ def test_空白也列候选且额度允许拆分():
     )
     flow = AgingWorkflow(截止日, [(0, 365), (366, 9999)])
     flow.run(期初, 分录)
-    assert len(flow.transfer_review['待核实']) == 1
+    assert not flow.transfer_review['待核实'] and not flow.transfer_review['模型复核']
+    assert not flow.transfer_review['统计']['候选组标识']
     flow.run(期初, 分录, transfer_decisions=[决定(3, 4, 60), 决定(3, 5, 40)])
     assert sorted(r['承接金额'] for r in flow.continuity_records) == [40, 60]
 
@@ -88,6 +89,7 @@ def test_跨日关联在转出日列出未入账线索():
         (4, 转移日.replace(month=7), '转入', '1122', '应收账款', '乙', 100, 0, ''),
     )
     分录['业务单号'] = ['', 'T01', 'T01']
+    分录.loc[1, '摘要'] = '结算主体变更'
     before, _ = 计算(分录, date_at=转移日.replace(month=5))
     assert not before.transfer_review['模型复核']
     flow, results = 计算(分录, date_at=转移日)
@@ -108,6 +110,7 @@ def test_待核实只追踪到仍持有该批次的下游():
         (7, 转移日.replace(day=3), '收', '1122', '应收账款', '丙', 0, 100, '收到货款'),
         (8, 转移日.replace(day=4), '新', '1122', '应收账款', '丙', 50, 0, '销售'),
     )
+    分录.loc[[1, 2], '对方科目'] = '应收账款'
     flow, _ = 计算(分录, date_at=转移日.replace(day=2))
     assert ['丙', '1122'] in flow.transfer_review['待核实'][0]['涉及分户']
     flow, _ = 计算(分录)
@@ -167,3 +170,36 @@ def test_业务号和引用凭证指向相同原行只复核一次():
     分录['业务单号'] = ['', '单一', '单一']
     flow, _ = 计算(分录)
     assert len(flow.transfer_review['模型复核']) == 1
+
+
+def test_普通收款销售及金额巧合不产生候选():
+    rows = [(2, 原日, '初', '1122', '应收账款', '甲', 2000, 0, '')]
+    for i in range(20):
+        voucher = f'日常{i}'
+        rows.extend([
+            (3+4*i, 转移日, voucher, '1122', '应收账款', '甲', 0, 100, f'通过银行转账收货款{i}'),
+            (4+4*i, 转移日, voucher, '1122', '应收账款', '乙', 100, 0, f'销售第{i}批货物'),
+            (5+4*i, 转移日, voucher, '1002', '银行存款', '', 100, 0, '转账到账'),
+            (6+4*i, 转移日, voucher, '6001', '主营业务收入', '', 0, 100, '销售'),
+        ])
+    分录 = 台账(*rows)
+    分录['业务单号'] = [''] + ['月度结算'] * 80
+    分录['附件编号'] = '发票01'
+    flow, results = 计算(分录)
+    assert not flow.transfer_review['统计']['候选组标识']
+    assert not flow.transfer_review['模型复核'] and not flow.transfer_review['待核实']
+    assert results['乙', '应收账款'].closing_balance == 2000
+    assert {e.source_date for e in results['乙','应收账款'].entries} == {转移日}
+
+
+def test_混合凭证只送涉及转移的往来行():
+    分录 = 台账(
+        (2, 原日, '初', '1122', '应收账款', '甲', 100, 0, ''),
+        (3, 转移日, '混', '1122', '应收账款', '甲', 0, 100, '债权转让协议尚待核对'),
+        (4, 转移日, '混', '1221', '其他应收款', '乙', 100, 0, '结算主体变更'),
+        (5, 转移日, '混', '1122', '应收账款', '丙', 100, 0, '销售一批配件'),
+    )
+    分录['对方科目'] = ['', '其他应收款', '应收账款', '主营业务收入']
+    flow, _ = 计算(分录)
+    item, = flow.transfer_review['模型复核']
+    assert item['涉及原账行'] == [3, 4]

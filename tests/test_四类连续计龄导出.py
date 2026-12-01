@@ -123,6 +123,7 @@ def test_上游待核实批次转给第三户时工作簿同步提示预览(tmp_
         (6, 转移日.replace(day=2), '转2', '1122', '应收账款', '宁波仓储', 100, 0, ''),
         (7, 原日, '原2', '1122', '应收账款', '南山机械', 60, 0, ''),
     )
+    book.loc[[1, 2], '对方科目'] = '应收账款'
     src, out = tmp_path / '上游待核实.xlsx', tmp_path / '下游列示.xlsx'
     book.to_excel(src, index=False)
     config = {'input': str(src), 'output': str(out), 'cutoffs': ['2025-12-31'],
@@ -140,7 +141,7 @@ def test_上游待核实批次转给第三户时工作簿同步提示预览(tmp_
         workbook.close()
 
 
-def test_有线索交模型但空白只列待核实(tmp_path):
+def test_只有明确的转移线索才交模型(tmp_path):
     book = 台账(
         (2, 原日, '初01', '1122', '应收账款', '青川材料', 100, 0, ''),
         (3, 转移日, '转01', '1122', '应收账款', '青川材料', 0, 40, '结算主体变更附件第8号'),
@@ -154,9 +155,25 @@ def test_有线索交模型但空白只列待核实(tmp_path):
               'normalize_names': False, 'include_receivable_bills': False}
     preview = execute(config, inspect_only=True)
     assert preview['status'] == 'needs_transfer_decisions'
-    assert len(preview['转移待复核']) == len(preview['转移待核实']) == 1
+    assert len(preview['转移待复核']) == 1 and not preview['转移待核实']
     config['transfer_decisions'] = [决定(3, 4, 40, 决定来源='模型复核')]
     preview = execute(config, inspect_only=True)
     assert preview['status'] == 'ready'
     assert preview['转移统计']['模型实际复核组数'] == 1
     assert preview['转移统计']['模型实际复核原账行数'] == 2
+
+
+def test_确有转移疑点但期末已结清不送模型(tmp_path):
+    book = 台账(
+        (2, 原日, '初', '1122', '应收账款', '甲', 100, 0, ''),
+        (3, 转移日, '转', '1122', '应收账款', '甲', 0, 100, '债权转让协议尚待核对'),
+        (4, 转移日, '转', '1221', '其他应收款', '乙', 100, 0, '结算主体变更'),
+        (5, 转移日.replace(day=3), '收', '1221', '其他应收款', '乙', 0, 100, '收回欠款'),
+    )
+    path = tmp_path / '原账.xlsx'
+    book.to_excel(path, index=False)
+    config = {'input': str(path), 'cutoffs': [str(转移日)], 'zero_opening': True, 'normalize_names': False}
+    assert execute(config, inspect_only=True)['status'] == 'needs_transfer_decisions'
+    config['cutoffs'] = ['2025-12-31']
+    preview = execute(config, inspect_only=True)
+    assert preview['status'] == 'ready' and not preview['转移待复核']

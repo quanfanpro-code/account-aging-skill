@@ -13,13 +13,24 @@ from src.core.receivable_bills import money, text
 NAMES = {code: name for name, code, _ in ACCOUNT_RULES} | {'1121': '应收票据'}
 NORMAL = {code: 1 if side == 'debit' else -1 for _, code, side in ACCOUNT_RULES} | {'1121': 1}
 UNCERTAIN = re.compile(r'拟转|未转|暂不转|撤销|冲回|退回|退款|代付|代收|收到.*款|银行.*[收付]')
-SETTLED = re.compile(r'(?:实际)?(?:银行收款|银行付款|收到货款|支付货款|独立销售|销售新发生|退款|退货)[。.]?')
+SETTLED = re.compile(r'收款|付款|货款|回款|销售|采购|退款|退货')
 LINK = re.compile(r'(?P<name>关联凭证|引用凭证|原凭证)[：:号\s]*(?P<ref>[\w-]+)')
 CROSS_UNIT = '跨单位转移'
 CROSS_ACCOUNT = '同单位跨科目转移'
 TEMPORARY = '暂估转正式'
 BILL = '应收账款与应收票据互转'
 DOCUMENT_EVIDENCE = ('输入补充依据', '附件', '附件引用', '附件编号', '凭证附件', '原始凭证')
+
+
+# “银行转账”、发票附件或普通业务单号在日常账中很常见。这里只识别改变债权、债务归属的表达。
+TRANSFER_WORDS = re.compile(
+    r'债[权务](?:转让|转移|承接|划转|承担)|(?:转让|承接|划转)债[权务]|'
+    r'结算(?:主体|单位)(?:变更|调整)|(?:变更|调整)结算(?:主体|单位)|结算调整清单|'
+    r'三方(?:转让|结算|协议)|(?:往来|挂账|账款|余额)(?:调户|转户|重分类|划转|转让)|'
+    r'调户|转户|重分类|转挂|改挂|另转.{1,20}户|(?:转至|改由|转由).{1,30}(?:户|名下|承接|承担|偿还)|'
+    r'(?:余额|应收账款|应付账款|其他应收款|其他应付款|预收账款|预付账款|合同资产|合同负债).{0,8}(?:转至|转入)|'
+    r'(?:转给|转至|转入).{1,30}(?:名下|的(?:应收|应付|其他应|预收|预付|合同))'
+)
 
 
 def row_id(value, fallback):
@@ -344,14 +355,26 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         for ref in LINK.finditer(row.memo):
             explicit_refs[row.scope, ref['ref']].append(row)
 
-    def inspect(group, identifier, allow_auto):
+    def transfer_hint(row):
+        fields = (row.memo, *(text(row.row.get(field)) for field in DOCUMENT_EVIDENCE))
+        return any(TRANSFER_WORDS.search(value) for value in fields)
+
+    hints = {row.id for row in rows if transfer_hint(row)}
+    account_counter = {row.id for row in rows if (counter := text(row.row.get('对方科目')))
+                       and (counter in NAMES or any(name in counter for name in NAMES.values()))}
+
+    def inspect(group, identifier, allow_auto, referenced=False):
         relevant = [row for row in group if (row.day <= cutoff or not allow_auto)
                     and max(room(row, 1), room(row, -1)) > 0]
         if len(relevant) < 2:
             return
+        relevant_ids = {row.id for row in relevant}
+        if not (relevant_ids & hints or relevant_ids & account_counter
+                or referenced or _identity_clash(relevant)):
+            return
         candidates = defaultdict(lambda: ([], []))
         for row in relevant:
-            claimed = re.search(r'转户|转入|移交|转移|调账|重分类', row.memo) or text(row.row.get('业务单号'))
+            claimed = row.id in hints or row.id in account_counter or referenced
             for side in (1, -1):
                 if room(row, side) <= 0:
                     continue
@@ -375,12 +398,11 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
             pairs.append((side, sources, targets))
         if not pairs:
             return
-        identified_groups.add(relevant[0].group if allow_auto else identifier)
         kept = []
         for row in relevant:
             counter = text(row.row.get('对方科目'))
-            if (SETTLED.fullmatch(row.memo) and re.search(r'银行|库存现金|收入', counter)
-                    and not any(name in counter for name in NAMES.values())):
+            if (row.id not in hints and row.id not in account_counter and SETTLED.search(row.memo)
+                    and re.search(r'银行|库存现金|收入', counter)):
                 review['本地排除'].append({'原账行号': str(row.id), '金额': max(room(row, 1), room(row, -1)) / 100,
                                       '依据': '摘要与对方科目证实为独立业务'})
             else:
@@ -397,6 +419,12 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
             return
         opposite = [entry for g in dict.fromkeys(r.group for r in kept) for entry in counter_entries[g]]
         identity_clash = _identity_clash(kept)
+        touch = {r.id: r for _, sources, targets in remaining for r in sources + targets}
+        narrative = bool(touch.keys() & hints)
+        counter_hint = bool(touch.keys() & account_counter)
+        if not (narrative or counter_hint or identity_clash or referenced):
+            return
+        identified_groups.add(relevant[0].group if allow_auto else identifier)
         if allow_auto and len(remaining) == 1 and not opposite and not identity_clash:
             side, sources, targets = remaining[0]
             if len(sources) == len(targets) == 1:
@@ -406,17 +434,15 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
                 if basis and amount == room(t, side) and amount <= roles[s.id, -side][0]:
                     register(s, t, amount, basis, {})
                     return
-        touch = {r.id: r for _, sources, targets in remaining for r in sources + targets}
         group_rows = sorted(touch.values(), key=lambda r: (r.day, r.position))
-        usable = identity_clash or bool(opposite) or any(row.memo or any(
-            text(row.row.get(field)) for field in ('业务单号', '对方科目', *DOCUMENT_EVIDENCE)) for row in group_rows)
+        usable = narrative or identity_clash or referenced
         item = {'候选编号': identifier, '原账分录': [row.display() for row in group_rows],
                 '相关非往来分录': opposite,
                 '原凭证组': list(dict.fromkeys(str(r.review_group) for r in group_rows)),
                 '涉及原账行': list(dict.fromkeys([r.id for r in group_rows] + [r['原账行号'] for r in opposite])),
                 '涉及分户': [list(key) for key in sorted({row.key for row in group_rows if row.day <= cutoff})],
                 '待核实原因': ('归一后的名称存在不同主体线索，须先核实名称关系' if identity_clash else
-                               '需查原凭证关系' if usable else '仅有分录结构，缺少业务关联证据')}
+                               '摘要、附件或凭证引用提示款项可能转移，须核实对应关系' if usable else '对方科目指向往来分户，需核实是否为同一笔款')}
         if any(row.day > cutoff for row in group_rows):
             item['待核实原因'] += '，关联转入记账日未到'
         review['模型复核' if usable else '待核实'].append(item)
@@ -428,12 +454,15 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
     seen_linked_rows = set()
     for key, group in explicit_refs.items():
         related = {r.id: r for r in group + vouchers.get(key, [])}
+        referenced = bool(vouchers.get(key)) and any(m['ref'] == key[1] for r in group for m in LINK.finditer(r.memo))
         same_rows = frozenset(related)
         if same_rows in seen_linked_rows:
             continue
-        seen_linked_rows.add(same_rows)
         if len({r.group for r in related.values()}) > 1 or (related and not any(r.voucher for r in related.values())):
-            covered.update(inspect(list(related.values()), f'引用:{key[-1]}:{min(map(str, related))}', False) or ())
+            matched = inspect(list(related.values()), f'引用:{key[-1]}:{min(map(str, related))}', False, referenced)
+            if matched:
+                seen_linked_rows.add(same_rows)
+                covered.update(matched)
     for (_, day), group in unnumbered.items():
         unmatched = [row for row in group if row.id not in covered]
         if len(unmatched) >= 2:

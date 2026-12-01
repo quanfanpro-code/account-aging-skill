@@ -84,16 +84,13 @@ def test_无凭证号时不同业务单的局部分录号不会丢账(tmp_path):
     assert outcome['结果'][0]['借方余额'] == 200
 
 
-def test_同一业务单部分维度漏填分录号先核实再计算(tmp_path):
+def test_同凭证仅有一方漏填分录号仍按客商取数(tmp_path):
     config = setup(tmp_path, [
         (2, 原日, '记1', '1122', '应收账款', '客户甲', 100, 0, '销售', '客商', 1, '单A'),
         (3, 原日, '记1', '1122', '应收账款', '项目甲', 100, 0, '销售', '项目', None, '单A'),
     ])
-    preview = execute(config, inspect_only=True)
-    assert preview['status'] == 'needs_dimension_decisions'
-    config['dimension_choices'] = {preview['维度待选'][0]['选择编号']: '客商'}
-    outcome = execute(config)
-    assert outcome['结果'][0]['借方余额'] == 100
+    assert execute(config, inspect_only=True)['status'] == 'ready'
+    assert execute(config)['结果'][0]['借方余额'] == 100
 
 
 def test_不同凭证可以分别选择维度并沿用旧的整批选择(tmp_path):
@@ -139,3 +136,54 @@ def test_原分录含未填类型的金额行先核实避免重复(tmp_path):
     assert preview['status'] == 'needs_dimension_decisions'
     config['dimension_choices'] = {preview['维度待选'][0]['选择编号']: '客商'}
     assert execute(config)['结果'][0]['借方余额'] == 100
+
+
+def test_维度合计一致缺号不逐笔取证且不同已知分录保留(tmp_path):
+    rows = [
+        (2, 原日, '记8', '1122', '应收账款', '客户甲', 100, 0, '销售', '客商', None, '单8'),
+        (3, 原日, '记8', '1122', '应收账款', '工具乙', 100, 0, '销售', '金融工具', None, '单8'),
+    ]
+    config = setup(tmp_path, rows)
+    assert execute(config, inspect_only=True)['status'] == 'ready'
+    assert execute(config)['结果'][0]['借方余额'] == 100
+
+    # 根据实际凭证补回分录号后，相同的展示金额可能属于一笔，也可能属于两笔。
+    for second_entry, expected in [(1, 100), (2, 200)]:
+        folder = tmp_path / str(expected)
+        folder.mkdir()
+        resolved = [(*rows[0][:10], 1, '单8'), (*rows[1][:10], second_entry, '单8')]
+        outcome = execute(setup(folder, resolved))
+        assert outcome['status'] == 'complete'
+        book = load_workbook(folder / '结果.xlsx', read_only=True, data_only=True)
+        try:
+            data = iter(book['账龄计算结果'].values)
+            header = next(data)
+            totals = [row[header.index('期末余额')] for row in data
+                      if row[header.index('科目编码')] == '资产合计']
+            assert totals == [expected]
+        finally:
+            book.close()
+
+
+def test_同业务单同维度合计缺凭证号不逐笔打断(tmp_path):
+    config = setup(tmp_path, [
+        (2, 原日, '', '1122', '应收账款', '客户甲', 100, 0, '销售', '客商', 1, '单8'),
+        (3, 原日, '', '1122', '应收账款', '工具乙', 100, 0, '销售', '金融工具', 1, '单8'),
+    ])
+    assert execute(config, inspect_only=True)['status'] == 'ready'
+
+
+def test_一致的非客商维度只选一次_金额差异单列(tmp_path):
+    rows = []
+    for i in range(10):
+        rows.extend([
+            (2+i*2, 原日, f'记{i}', '1122', '应收账款', '工具甲', 100, 0, '销售', '金融工具', None),
+            (3+i*2, 原日, f'记{i}', '1122', '应收账款', '项目甲', 98 if i==9 else 100, 0, '销售', '项目', None),
+        ])
+    config = setup(tmp_path, rows)
+    outcome = execute(config, inspect_only=True)
+    regular, exception = sorted(outcome['维度待选'], key=lambda item: -item['涉及组数'])
+    assert regular['涉及组数'] == 9
+    assert exception['涉及组数'] == 1 and exception['示例'][0]['凭证号'] == '记9'
+    config['dimension_choices'] = {regular['选择编号']: '金融工具', exception['选择编号']: '项目'}
+    assert execute(config)['结果'][0]['借方余额'] == 998

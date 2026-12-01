@@ -1,5 +1,6 @@
 """由agent准备参数、处理对话确认并调用；不弹窗，不要求用户填写配置。"""
 import argparse
+from collections import defaultdict
 from datetime import date
 from pathlib import Path
 import json
@@ -69,6 +70,27 @@ def load_inputs(config):
     return source,opening,journal
 
 
+def outstanding_transfer_groups(flow):
+    """从仍有余额的分户追到相关候选，保留连续转移中影响下游账龄的事项。"""
+    by_account = defaultdict(list)
+    for item in flow.transfer_review['模型复核'] + flow.transfer_review['待核实']:
+        for key in item['涉及分户']:
+            by_account[tuple(key)].append(item)
+    accounts = [(r.detail_name, r.subject_code) for r in flow.source_results if abs(r.closing_balance) >= .005]
+    seen = set()
+    groups = set()
+    while accounts:
+        key = accounts.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        for item in by_account.get(key, ()):
+            if item['候选编号'] not in groups:
+                groups.add(item['候选编号'])
+                accounts.extend(tuple(k) for k in item['涉及分户'])
+    return groups
+
+
 def execute(config,*,inspect_only=False):
     started = perf_counter()
     source,opening,journal=load_inputs(config)
@@ -91,7 +113,7 @@ def execute(config,*,inspect_only=False):
     if dimension_questions:
         return {'status': 'needs_dimension_decisions', '维度待选': dimension_questions,
                 '读取序时账行数': original_journal_count,
-                '说明': '按科目向用户列出可选维度、各自借贷合计及原因，确认后再计算。'}
+                '说明': '相同的维度口径统一选择；只对列出的差异查看对应凭证，现有资料不能解释时集中询问。'}
     normalized=normalize_accounts(opening,journal,config)
     if normalized['status']!='ready':
         return {'status':normalized['status'],'名称候选数量':normalized['candidate_count'],
@@ -133,6 +155,7 @@ def execute(config,*,inspect_only=False):
         local_exclusions.update((r['原账行号'], r.get('涉及原账行', '')) for r in review['本地排除'])
         screening_seconds += stats['本地筛选秒数']
         current_pending = list(review['待核实'])
+        outstanding = outstanding_transfer_groups(flow) if review['模型复核'] else set()
         for item in review['模型复核']:
             group = item['候选编号']
             decision = deferred.get(group)
@@ -142,7 +165,7 @@ def execute(config,*,inspect_only=False):
                     current_reviewed.update(item['原凭证组'])
                     current_decisions.add(('复核意见', group, tuple(item['涉及原账行'])))
                     reviewed_rows.update(item['涉及原账行'])
-            else:
+            elif group in outstanding:
                 model_queue[group] = item
                 current_pending.append(item)
         reuse += len(current_decisions & previous_decisions)

@@ -1,6 +1,7 @@
 """在进入名称归一前，选择同一笔款重复登记的辅助核算维度。"""
 from collections import defaultdict
 import json
+import re
 import unicodedata
 
 import pandas as pd
@@ -64,10 +65,9 @@ def _groups(frame, column, kind, cutoff, include_bills):
             for entry, dimension, position, row in batch:
                 groups['' if partial_entry else entry][dimension].append((position, row))
             for entry, dimensions in groups.items():
-                reliable = kind == '期初' or (
-                    not partial_entry and bool(document or (voucher[2] and entry))
-                    and not (len(documents) > 1 and '' in documents and not entry))
-                yield scope, subject, (*voucher, entry, document), reliable, partial_entry, dimensions
+                ambiguous = ((partial_entry and len(entries - {''}) > 1)
+                             or (not document and len(documents - {''}) > 1 and not entry))
+                yield scope, subject, (*voucher, entry, document), ambiguous, dimensions
 
 
 def choose_dimensions(opening, journal, choices=None, *, cutoff=None, include_receivable_bills=True):
@@ -83,7 +83,7 @@ def choose_dimensions(opening, journal, choices=None, *, cutoff=None, include_re
             outputs.append(table)
             continue
         discarded = set()
-        for scope, subject, reference, reliable, partial_entry, dimensions in _groups(
+        for scope, subject, reference, ambiguous, dimensions in _groups(
                 table, field, kind, cutoff, include_receivable_bills):
             if len(dimensions) < 2:
                 continue
@@ -100,20 +100,34 @@ def choose_dimensions(opening, journal, choices=None, *, cutoff=None, include_re
                 frozenset(value for _, row in rows if (value := text(row.get('摘要'))))
                 for rows in dimensions.values()
             } - {frozenset()}
-            memo_conflict = kind == '序时账' and not reference[3] and len(memos) > 1
+            # 两种视图可以有不同说明；摘要确实指向另一笔交易才单独核对。
+            memo_conflict = (kind == '序时账' and not reference[3] and len(memos) > 1
+                             and any(re.search(r'另[一笔外行]|独立[业交款]|分别入账', memo)
+                                     for summaries in memos for memo in summaries))
+            refs_by_dimension = [
+                {ref for _, row in rows for ref in re.findall(
+                    r'(?:销项发票|进项发票|发票|合同)(?:号码?|编号)?[：: ]*([A-Za-z]*[0-9][A-Za-z0-9-]*)',
+                    text(row.get('摘要')))}
+                for rows in dimensions.values()
+            ]
+            nonempty_refs = [refs for refs in refs_by_dimension if refs]
+            memo_conflict |= (not reference[3] and len(nonempty_refs) > 1
+                              and not set.intersection(*nonempty_refs))
             if memo_conflict and not reference[4]:
                 old_key = json.dumps([old_key, '摘要冲突'], ensure_ascii=False)
-            key = json.dumps([kind, *scope, *subject, *reference, names, agreeing, reliable],
-                             ensure_ascii=False, separators=(',', ':'))
-            automatic = (agreeing and reliable and not memo_conflict
-                         and MISSING_DIMENSION not in dimensions and len(priority) == 1)
-            # 旧版按科目整批决定，仅沿用到原分组完整且维度已标明的记录。
-            previous = choices.get(old_key) if not partial_entry and MISSING_DIMENSION not in dimensions else None
-            chosen = priority[0] if automatic else choices.get(key, previous)
+            regular = agreeing and not (memo_conflict or ambiguous or MISSING_DIMENSION in dimensions)
+            old_group_reliable = kind == '期初' or bool(reference[4] or (reference[2] and reference[3]))
+            single_key = json.dumps([kind, *scope, *subject, *reference, names, agreeing, old_group_reliable],
+                                    ensure_ascii=False, separators=(',', ':'))
+            key = (json.dumps([kind, *scope, *subject, names, '统一取数'], ensure_ascii=False,
+                              separators=(',', ':')) if regular else single_key)
+            automatic = regular and len(priority) == 1
+            previous = choices.get(old_key) if not (ambiguous or memo_conflict or MISSING_DIMENSION in dimensions) else None
+            chosen = priority[0] if automatic else choices.get(single_key, choices.get(key, previous))
             reason = ('同一凭证或科目的各维度借贷金额完全一致' if agreeing
                       else '同一范围的各维度借贷金额不同，须核实取数口径')
-            if not reliable:
-                reason += '，未取得完整且能区分同一原分录的凭证、分录或业务单标识'
+            if ambiguous:
+                reason += '，有多笔不同业务或分录，部分行无法定位到其中一笔'
             if memo_conflict:
                 reason += '，摘要指向不同业务，须核实原分录'
             if MISSING_DIMENSION in dimensions:
