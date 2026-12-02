@@ -12,6 +12,7 @@ PAYMENT_OR_RETURN=re.compile(r'退货|退回|退款|银行|现金|(?<!应)(?<!�
 def identify_temporary(journal,cutoff):
     """摘要补足暂估身份；引用冲回须同单位、同科目且唯一指向原暂估凭证。"""
     result=journal.copy().reset_index(drop=True)
+    result['_引用暂估原行'] = ''
     records=[];events=[]
     for index,row in result.iterrows():
         day=pd.to_datetime(row.get('日期'),errors='coerce')
@@ -32,7 +33,7 @@ def identify_temporary(journal,cutoff):
     originals=[event for event in events if event['basis'] and event['inc']>0
         and not PAYMENT_OR_RETURN.search(event['memo'])]
     for event in events:
-        if event['basis'] or event['dec']<=0 or PAYMENT_OR_RETURN.search(event['memo']):continue
+        if event['dec']<=0 or PAYMENT_OR_RETURN.search(event['memo']):continue
         memo=event['memo']
         if not re.search(r'红冲|冲销|冲回|冲减',memo):continue
         full=re.search(r'(\d{4})-(\d{1,2})-(\d{1,2})\s*([^\s\d]+)-0*(\d+)号?凭证',memo)
@@ -65,6 +66,9 @@ def identify_temporary(journal,cutoff):
         if not event['basis']:continue
         index=event['index'];row=event['row']
         result.at[index,'_是否暂估']=True
+        if event['reference'] != '':
+            value = event['reference']
+            result.at[index, '_引用暂估原行'] = str(int(value)) if isinstance(value, float) else str(value).strip()
         records.append({'单位':row['明细名称'],'科目名称':row[CATEGORY_COLUMN],
             '日期':event['day'],'凭证号':text(row.get('凭证号')),
             '借方金额':row.get('借方金额',0),'贷方金额':row.get('贷方金额',0),

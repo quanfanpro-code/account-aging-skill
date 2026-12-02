@@ -30,6 +30,11 @@ def is_temporary_reduction(row):
             and bool(re.search(r'红冲|冲回|冲减|冲估|冲销|冲暂估|转(?:入)?正式', row.memo)))
 
 
+def temporary_origin(row, side):
+    ref = text(row.row.get('_引用暂估原行'))
+    return f'分录:{ref}:{side}' if ref else ''
+
+
 def after_consuming(entry, amount):
     """对抵消耗一个同源批次时同步扣减其承接份额。"""
     left = money(amount)
@@ -167,6 +172,7 @@ class ContinuityLedger:
     def _track_pending(self, item):
         identifier = item['候选编号']
         self.pending_items[identifier] = item
+        item['期末涉及分户'] = []
         for row in item['原账分录']:
             self.pending_by_row[row['原账行号']].add(identifier)
 
@@ -175,9 +181,10 @@ class ContinuityLedger:
             key = [result.detail_name, result.subject_code]
             for entry in result.entries:
                 for identifier in entry.continuity_pending:
-                    accounts = self.pending_items[identifier]['涉及分户']
-                    if key not in accounts:
-                        accounts.append(key)
+                    item = self.pending_items[identifier]
+                    for field in ('涉及分户', '期末涉及分户'):
+                        if key not in item[field]:
+                            item[field].append(key)
 
     def _ordinary(self, row, side, cents):
         if cents <= 0:
@@ -185,7 +192,10 @@ class ContinuityLedger:
         ticket = row.code == '1121'
         queue = self.lots[row.key, -side]
         if side == -NORMAL[row.code] and is_temporary_reduction(row):
-            removed, cents = self._take(queue, cents, temporary=True)
+            origin = temporary_origin(row, -side)
+            removed, cents = self._take(queue, cents, temporary=True, origin=origin)
+            if cents and origin:
+                raise ValueError(f'{row.unit} 第 {row.id} 行所引用的原暂估批次余额不足，请核实冲回额度')
             self._record_consumption(removed)
             if not cents:
                 return
@@ -243,6 +253,8 @@ class ContinuityLedger:
         occupied = defaultdict(int)
         in_transit = {}
 
+        first_departure = {}
+        by_source = defaultdict(list)
         for move in moves:
             if not self._reliable_order(move, day_vouchers):
                 self._pending(move, '同日涉及多个凭证，先后顺序须核实')
@@ -254,9 +266,16 @@ class ContinuityLedger:
             elif move.source.day == move.target.day and move.target.position < first.position:
                 self._pending(move, '转入行记录在转出行之前，须核实记账顺序')
                 continue
-            departures[first.id].append(move)
+            by_source[move.source.id].append(move)
+            previous = first_departure.get(move.source.id)
+            if previous is None or first.position < previous.position:
+                first_departure[move.source.id] = first
             arrival_row = first if same_voucher else move.target
             arrivals[arrival_row.id].append(move)
+        for source_id, outgoing in by_source.items():
+            # 同一转出行的指定批次先预留，各转入行仍在实际入账时承接。
+            departures[first_departure[source_id].id].extend(
+                sorted(outgoing, key=lambda move: not (move.origin or move.reversal)))
         for move in temporary:
             first, last = sorted((move.source, move.target), key=lambda row: (row.day, row.position))
             temp_first[first.id].append(move)
@@ -293,7 +312,8 @@ class ContinuityLedger:
                               replace(lot, entry=entry, path=path, bill=move.target.bill))
             for move in temp_first[row.id]:
                 pieces, missing = self._take(self.lots[move.source.key, move.side], move.amount,
-                                             temporary=bool(move.source.row.get('_是否暂估', False)))
+                                             temporary=bool(move.source.row.get('_是否暂估', False)),
+                                             origin=temporary_origin(move.source, move.side))
                 in_transit[move.id] = pieces
                 if missing:
                     self._record(move, missing, status='原款批次待核实')

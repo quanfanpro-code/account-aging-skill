@@ -33,6 +33,24 @@ def _amounts(rows, columns):
     return tuple(totals)
 
 
+INVOICE_ID = re.compile(r'(?:销项|进项)?发票(?:号码?|编号)?[：: ]*([A-Za-z]*[0-9][A-Za-z0-9-]*)')
+
+
+def _invoice_groups(dimensions):
+    """有交叉也有独有发票的维度，按发票分别核对。"""
+    invoices = defaultdict(lambda: defaultdict(list))
+    for dimension, rows in dimensions.items():
+        for position, row in rows:
+            memo = text(row.get('摘要'))
+            refs = INVOICE_ID.findall(memo)
+            if len(refs) != 1 or re.search(r'[、,，/及和]\s*[A-Za-z]*\d', memo):
+                return {}
+            invoices[refs[0]][dimension].append((position, row))
+    if len(invoices) > 1 and any(len(group) > 1 for group in invoices.values()):
+        return invoices
+    return {}
+
+
 def _groups(frame, column, kind, cutoff, include_bills):
     vouchers = defaultdict(list)
     for position, row in enumerate(frame.to_dict('records')):
@@ -67,7 +85,14 @@ def _groups(frame, column, kind, cutoff, include_bills):
             for entry, dimensions in groups.items():
                 ambiguous = ((partial_entry and len(entries - {''}) > 1)
                              or (not document and len(documents - {''}) > 1 and not entry))
-                yield scope, subject, (*voucher, entry, document), ambiguous, dimensions
+                reference = (*voucher, entry, document)
+                invoices = (_invoice_groups(dimensions) if kind == '序时账' and not entry
+                            and not ambiguous and len(dimensions) > 1 else {})
+                if invoices:
+                    for invoice, parts in invoices.items():
+                        yield scope, subject, (*reference, invoice), False, parts
+                else:
+                    yield scope, subject, reference, ambiguous, dimensions
 
 
 def choose_dimensions(opening, journal, choices=None, *, cutoff=None, include_receivable_bills=True):
@@ -112,7 +137,7 @@ def choose_dimensions(opening, journal, choices=None, *, cutoff=None, include_re
             ]
             nonempty_refs = [refs for refs in refs_by_dimension if refs]
             memo_conflict |= (not reference[3] and len(nonempty_refs) > 1
-                              and not set.intersection(*nonempty_refs))
+                              and any(refs != nonempty_refs[0] for refs in nonempty_refs[1:]))
             if memo_conflict and not reference[4]:
                 old_key = json.dumps([old_key, '摘要冲突'], ensure_ascii=False)
             regular = agreeing and not (memo_conflict or ambiguous or MISSING_DIMENSION in dimensions)

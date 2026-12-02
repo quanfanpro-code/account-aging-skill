@@ -161,7 +161,7 @@ class ReportGenerator:
                 key = item['转出科目'], item['转出单位']
                 departures[key][item['类型']] += round(item['承接金额'] * 100)
         pending = {tuple(key) for item in config.get('transfer_pending', ())
-                   for key in item.get('涉及分户', ())}
+                   for key in item.get('期末涉及分户', item.get('涉及分户', ()))}
         notes = {}
         for result in results:
             grouped = defaultdict(int)

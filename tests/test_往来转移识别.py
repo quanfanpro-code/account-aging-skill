@@ -94,10 +94,10 @@ def test_跨日关联在转出日列出未入账线索():
     assert not before.transfer_review['模型复核']
     flow, results = 计算(分录, date_at=转移日)
     assert not results
-    item, = flow.transfer_review['模型复核']
-    assert item['涉及分户'] == [['甲', '1122']]
-    assert '未到' in item['待核实原因']
-    assert {r['原账行号'] for r in item['原账分录']} == {3, 4}
+    assert not flow.transfer_review['模型复核']
+    record, = flow.continuity_records
+    assert record['状态'] == '转入记账日未到'
+    assert (record['转出行'], record['转入行'], record['承接金额']) == (3, 4, 100)
 
 
 def test_待核实只追踪到仍持有该批次的下游():
@@ -124,7 +124,7 @@ def test_跨凭证的实际复核数量和可读证据():
         (4, 转移日.replace(day=2), '记30', '1122', '应收账款', '乙', 100, 0, ''),
     )
     分录['业务单号'] = ['', 'X', 'X']
-    分录['输入补充依据'] = ['', '三方协议附件一', '三方协议附件一']
+    分录['输入补充依据'] = ['', '三方协议附件一', '三方协议受让单位与实际入账不一致']
     flow, _ = 计算(分录)
     item, = flow.transfer_review['模型复核']
     assert len(item['原凭证组']) == 2 and set(item['涉及原账行']) == {3, 4}
@@ -135,7 +135,7 @@ def test_跨凭证的实际复核数量和可读证据():
     assert len(flow.transfer_review['统计']['模型决定标识']) == 1
 
 
-def test_空凭证同日结构进入复核且有业务单号不重复送审():
+def test_两户明确且唯一对应时缺少凭证号也能本地处理():
     分录 = 台账(
         (2, 原日, '', '1122', '应收账款', '甲', 100, 0, ''),
         (3, 转移日, '', '1122', '应收账款', '甲', 0, 100, '将甲户余额转至乙户'),
@@ -145,9 +145,9 @@ def test_空凭证同日结构进入复核且有业务单号不重复送审():
         if 有单号:
             分录['业务单号'] = ['', 'X', 'X']
         flow, _ = 计算(分录)
-        assert not flow.continuity_records
-        item, = flow.transfer_review['模型复核']
-        assert set(item['涉及原账行']) == {3, 4}
+        assert not flow.transfer_review['模型复核']
+        record, = flow.continuity_records
+        assert (record['转出行'], record['转入行'], record['原始日期']) == (3, 4, 原日)
 
 
 def test_补充凭据与摘要冲突须复核():

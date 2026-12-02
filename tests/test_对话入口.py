@@ -153,7 +153,7 @@ def test_模型复核跨凭证按实际看过的两张凭证统计(tmp_path):
         (4, date(2025, 7, 1), '记30', '1221', '其他应收款', '乙', 100, 0, ''),
     )
     journal['业务单号'] = ['', '关联8', '关联8']
-    journal.loc[1, '摘要'] = '按三方协议变更结算主体'
+    journal.loc[1, '摘要'] = '三方协议的结算主体与实际入账不一致'
     config = inputs(tmp_path)
     journal.to_excel(config['input'], sheet_name='序时账', index=False)
     config.update(cutoffs=['2025-09-30', '2025-12-31'], normalize_names=False, include_receivable_bills=False)

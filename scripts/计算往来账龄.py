@@ -70,27 +70,6 @@ def load_inputs(config):
     return source,opening,journal
 
 
-def outstanding_transfer_groups(flow):
-    """从仍有余额的分户追到相关候选，保留连续转移中影响下游账龄的事项。"""
-    by_account = defaultdict(list)
-    for item in flow.transfer_review['模型复核'] + flow.transfer_review['待核实']:
-        for key in item['涉及分户']:
-            by_account[tuple(key)].append(item)
-    accounts = [(r.detail_name, r.subject_code) for r in flow.source_results if abs(r.closing_balance) >= .005]
-    seen = set()
-    groups = set()
-    while accounts:
-        key = accounts.pop()
-        if key in seen:
-            continue
-        seen.add(key)
-        for item in by_account.get(key, ()):
-            if item['候选编号'] not in groups:
-                groups.add(item['候选编号'])
-                accounts.extend(tuple(k) for k in item['涉及分户'])
-    return groups
-
-
 def execute(config,*,inspect_only=False):
     started = perf_counter()
     source,opening,journal=load_inputs(config)
@@ -154,18 +133,18 @@ def execute(config,*,inspect_only=False):
         local_confirmations.update(r['事项编号'] for r in review['本地确认'])
         local_exclusions.update((r['原账行号'], r.get('涉及原账行', '')) for r in review['本地排除'])
         screening_seconds += stats['本地筛选秒数']
-        current_pending = list(review['待核实'])
-        outstanding = outstanding_transfer_groups(flow) if review['模型复核'] else set()
+        current_pending = [item for item in review['待核实'] if item.get('期末涉及分户')]
         for item in review['模型复核']:
             group = item['候选编号']
             decision = deferred.get(group)
             if decision and decision.get('依据'):
-                current_pending.append({**item, '待核实原因': decision['依据']})
+                if item.get('期末涉及分户'):
+                    current_pending.append({**item, '待核实原因': decision['依据']})
                 if decision.get('决定来源') == '模型复核':
                     current_reviewed.update(item['原凭证组'])
                     current_decisions.add(('复核意见', group, tuple(item['涉及原账行'])))
                     reviewed_rows.update(item['涉及原账行'])
-            elif group in outstanding:
+            elif item.get('期末涉及分户'):
                 model_queue[group] = item
                 current_pending.append(item)
         reuse += len(current_decisions & previous_decisions)

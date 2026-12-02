@@ -19,6 +19,13 @@ CROSS_UNIT = '跨单位转移'
 CROSS_ACCOUNT = '同单位跨科目转移'
 TEMPORARY = '暂估转正式'
 BILL = '应收账款与应收票据互转'
+SUBJECT_NAMES = '|'.join(NAMES.values())
+NAMED_ROUTE = re.compile(
+    rf'(?:将|把)?(?P<source>.+?)(?:户余额|的(?P<old_account>{SUBJECT_NAMES}))?'
+    rf'(?:转至|转入|转给|转到|转)(?P<target>.+?)(?:户|的(?P<new_account>{SUBJECT_NAMES}))?$')
+TRANSFER_STATEMENT = re.compile(
+    r'(?:(?:按|根据)?三方协议)?(?:变更结算主体|结算主体变更|债权转让|债务转移|往来调户|往来转户)'
+    r'(?:附件第?[\w-]+号?)?$')
 DOCUMENT_EVIDENCE = ('输入补充依据', '附件', '附件引用', '附件编号', '凭证附件', '原始凭证')
 
 
@@ -196,10 +203,11 @@ def _identity_clash(rows):
 
 def _simple_evidence(source, target):
     memo = {row.memo.replace(' ', '').rstrip('。') for row in (source, target) if row.memo}
-    if not memo or any(UNCERTAIN.search(value) for value in memo):
+    if any(UNCERTAIN.search(value) for value in memo):
         return ''
-    # 摘要只能在其余凭证证据一致时单独作为确认依据。
-    if any(text(row.row.get(name)) for row in (source, target) for name in DOCUMENT_EVIDENCE):
+    evidence = [text(row.row.get(field)) for row in (source, target) for field in DOCUMENT_EVIDENCE]
+    if any(UNCERTAIN.search(value) or re.search(r'未获|未同意|待核|不符|有误|不一致|否决', value)
+           for value in evidence):
         return ''
     refs = {text(row.row.get('业务单号')) for row in (source, target)} - {''}
     if len(refs) > 1:
@@ -208,20 +216,29 @@ def _simple_evidence(source, target):
         counter = text(row.row.get('对方科目'))
         if counter and counter not in (other.code, NAMES[other.code]):
             return ''
-    accepted_phrases = set()
-    for old in {source.unit, text(source.row.get('原始往来单位'))} - {''}:
-        for new in {target.unit, text(target.row.get('原始往来单位'))} - {''}:
-            a, b = NAMES[source.code], NAMES[target.code]
-            if source.code == target.code:
-                phrases = {f'将{old}户余额转至{new}户', f'将{old}的{a}转至{new}',
-                           f'将{old}的{a}转入{new}的{b}'}
-            elif source.unit == target.unit:
-                phrases = {f'将{old}的{a}转入{b}', f'{old}的{a}转入{b}',
-                           f'将{old}的{a}转入{new}的{b}'}
-            else:
-                phrases = {f'将{old}的{a}转入{new}的{b}', f'将{old}的{a}转至{new}的{b}'}
-            accepted_phrases.update(phrases)
-    if memo <= accepted_phrases:
+    old_names = {source.unit, text(source.row.get('原始往来单位'))} - {''}
+    new_names = {target.unit, text(target.row.get('原始往来单位'))} - {''}
+    old_account, new_account = NAMES[source.code], NAMES[target.code]
+
+    def matches_route(route):
+        return (route['source'] in old_names and route['target'] in new_names
+                and route['old_account'] in (None, old_account)
+                and route['new_account'] in (None, new_account))
+
+    for value in evidence:
+        route = NAMED_ROUTE.fullmatch(value.replace(' ', '').rstrip('。'))
+        if route and (route['source'] in old_names or route['target'] in new_names) and not matches_route(route):
+            return ''
+    same_unit = {f'{prefix}{name}的{old_account}转入{new_account}'
+                 for prefix in ('', '将', '把') for name in old_names} if source.unit == target.unit else set()
+    if not memo:
+        shared = {text(source.row.get(f)) for f in DOCUMENT_EVIDENCE} & {text(target.row.get(f)) for f in DOCUMENT_EVIDENCE}
+        if (refs and all(text(r.row.get('业务单号')) for r in (source, target)) and
+                any(re.fullmatch(r'三方协议(?:附件[\w-]+)?', value) for value in shared)):
+            return '两行引用同一业务单号和三方协议，分户及金额唯一对应'
+        return ''
+    if all(value in same_unit or TRANSFER_STATEMENT.fullmatch(value)
+           or ((route := NAMED_ROUTE.fullmatch(value)) and matches_route(route)) for value in memo):
         return '原账摘要明确指出转出与转入，凭证两边唯一对应'
     return ''
 
@@ -308,14 +325,6 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         else:
             register(s, t, amount, basis, decision, decision_index)
 
-    for link in accepted:
-        if link.reversal:
-            prior = events_by_id.get(link.reversal)
-            if (prior is None or prior is link or prior.side != link.side or link.amount > prior.amount or
-                    prior.target.key != link.source.key or prior.source.key != link.target.key or
-                    (prior.target.day, prior.target.position) > (link.source.day, link.source.position)):
-                raise ValueError(f'{link.id} 冲回分录须返还原事项对应的原款，且入账时间、分户、额度须一致')
-
     counter_entries = defaultdict(list)
     evidence_groups = {row.id: row.review_group for row in rows} if extra_reviewed else {}
     if raw_journal is not None and not raw_journal.empty:
@@ -355,16 +364,32 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         for ref in LINK.finditer(row.memo):
             explicit_refs[row.scope, ref['ref']].append(row)
 
+    # 用实际出现的单位名称识别简写，例如“甲转乙”，避免把“银行转账”当成转户。
+    names = {name for row in rows for name in (row.unit, text(row.row.get('原始往来单位'))) if name}
+    named = defaultdict(list)
+    named_ids = set()
+    for row in rows:
+        if row.code == '1121' or row.unit == BLANK_DETAIL:
+            continue
+        route = NAMED_ROUTE.fullmatch(row.memo.replace(' ', '').rstrip('。'))
+        if not route or route['source'] not in names or route['source'] == route['target']:
+            continue
+        old, new = route.group('source', 'target')
+        named[row.scope, old, new].append(row)
+        named_ids.add(row.id)
+        if row.unit not in (old, new) and text(row.row.get('原始往来单位')) not in (old, new):
+            named[row.scope, old, row.unit].append(row)
+
     def transfer_hint(row):
         fields = (row.memo, *(text(row.row.get(field)) for field in DOCUMENT_EVIDENCE))
         return any(TRANSFER_WORDS.search(value) for value in fields)
 
-    hints = {row.id for row in rows if transfer_hint(row)}
+    hints = named_ids | {row.id for row in rows if transfer_hint(row)}
     account_counter = {row.id for row in rows if (counter := text(row.row.get('对方科目')))
                        and (counter in NAMES or any(name in counter for name in NAMES.values()))}
 
-    def inspect(group, identifier, allow_auto, referenced=False):
-        relevant = [row for row in group if (row.day <= cutoff or not allow_auto)
+    def inspect(group, identifier, same_voucher, referenced=False, linked=False):
+        relevant = [row for row in group if (row.day <= cutoff or not same_voucher)
                     and max(room(row, 1), room(row, -1)) > 0]
         if len(relevant) < 2:
             return
@@ -424,8 +449,8 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         counter_hint = bool(touch.keys() & account_counter)
         if not (narrative or counter_hint or identity_clash or referenced):
             return
-        identified_groups.add(relevant[0].group if allow_auto else identifier)
-        if allow_auto and len(remaining) == 1 and not opposite and not identity_clash:
+        identified_groups.add(relevant[0].group if same_voucher else identifier)
+        if (same_voucher or linked) and len(remaining) == 1 and not opposite and not identity_clash:
             side, sources, targets = remaining[0]
             if len(sources) == len(targets) == 1:
                 s, t = sources[0], targets[0]
@@ -433,7 +458,7 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
                 basis = _simple_evidence(s, t)
                 if basis and amount == room(t, side) and amount <= roles[s.id, -side][0]:
                     register(s, t, amount, basis, {})
-                    return
+                    return touch.keys()
         group_rows = sorted(touch.values(), key=lambda r: (r.day, r.position))
         usable = narrative or identity_clash or referenced
         item = {'候选编号': identifier, '原账分录': [row.display() for row in group_rows],
@@ -459,14 +484,37 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         if same_rows in seen_linked_rows:
             continue
         if len({r.group for r in related.values()}) > 1 or (related and not any(r.voucher for r in related.values())):
-            matched = inspect(list(related.values()), f'引用:{key[-1]}:{min(map(str, related))}', False, referenced)
+            matched = inspect(list(related.values()), f'引用:{key[-1]}:{min(map(str, related))}', False, referenced, linked=True)
             if matched:
                 seen_linked_rows.add(same_rows)
+                covered.update(matched)
+    for (_, old, new), group in named.items():
+        group = [r for r in group if r.id not in covered and max(room(r, 1), room(r, -1)) > 0]
+        if len({r.review_group for r in group}) < 2 or not any(r.day <= cutoff for r in group):
+            continue
+        # 同一摘要反复出现时，仅拆开前一笔已转入、下一笔才转出的独立往来。
+        pairs = list(zip(group[::2], group[1::2]))
+        sequential = (len(group) == 2 * len(pairs) and
+                      all(old in (s.unit, text(s.row.get('原始往来单位'))) and
+                          new in (t.unit, text(t.row.get('原始往来单位'))) and
+                          (s.debit, s.credit) == (t.credit, t.debit) for s, t in pairs) and
+                      all(first.day < later.day for first, later in zip(group[1::2], group[2::2])))
+        for portion in (pairs if sequential else [group]):
+            matched = inspect(portion, f'转户:{old}:{new}:{portion[0].id}', False, linked=True)
+            if matched:
                 covered.update(matched)
     for (_, day), group in unnumbered.items():
         unmatched = [row for row in group if row.id not in covered]
         if len(unmatched) >= 2:
             inspect(unmatched, f'无凭证号:{day}:{unmatched[0].id}', False)
+
+    for link in accepted:
+        if link.reversal:
+            prior = events_by_id.get(link.reversal)
+            if (prior is None or prior is link or prior.side != link.side or link.amount > prior.amount or
+                    prior.target.key != link.source.key or prior.source.key != link.target.key or
+                    (prior.target.day, prior.target.position) > (link.source.day, link.source.position)):
+                raise ValueError(f'{link.id} 冲回分录须返还原事项对应的原款，且入账时间、分户、额度须一致')
 
     review['统计'] = {'候选组标识': {str(group) for group in identified_groups},
                     '模型复核组标识': {str(group) for group in reviewed},

@@ -53,6 +53,8 @@ class AgingWorkflow:
             names=df['科目名称'].fillna('').astype(str)
             is_bill=names.str.contains('应收票据') | (df['科目编码'].astype(str).str.startswith('1121') & ~names.str.contains('|'.join(CATEGORIES)))
             is_bill &= ~names.str.contains('坏账准备|减值准备')
+            if include_receivable_bills:
+                df['_账龄原行序'] = range(len(df))
             selected=filter_current_accounts(df[~is_bill] if include_receivable_bills else df,data_kind=kind,source_label=kind).dataframe
             selected['_原科目编码']=selected.get('原科目编码',selected['科目编码']);selected['_原单位名称']=selected['明细名称']
             selected['_原科目名称']=selected.get('原科目名称',selected['_原科目名称'])
@@ -75,9 +77,12 @@ class AgingWorkflow:
                 bills['明细名称']=bills['明细名称'].map(lambda name:aliases.get(name,name))
                 bills['科目编码']='1121';bills['科目名称']='应收票据'
                 bills[CATEGORY_COLUMN]='应收票据';bills[DIRECTION_COLUMN]='debit';bills['_是否暂估']=False
-                selected=pd.concat([selected,bills],axis=0).sort_index(kind='stable')
+                selected=pd.concat([selected,bills],ignore_index=True).sort_values('_账龄原行序').drop(columns='_账龄原行序')
             return selected
         self.opening_input=prepare(opening,'opening');self.journal_input=prepare(journal,'journal')
+        if self.opening_aging_columns and self.opening_date is None and not self.opening_input.empty:
+            if (self.opening_input['借方余额'] != self.opening_input['贷方余额']).any():
+                raise ValueError('有期初账龄分档时须提供期初日期')
         self.journal_input,self.temporary_identification_records=identify_temporary(self.journal_input,self.cutoff_date)
         self.journal_input,self.transfer_records=mark_transfers(self.journal_input,self.cutoff_date)
         rows = postings(self.journal_input)
@@ -108,6 +113,10 @@ class AgingWorkflow:
             active.add(link.source.key)
             active.add(link.target.key)
 
+        pending_items = [*self.transfer_review['待核实'], *self.transfer_review['模型复核']]
+        for item in pending_items:
+            active.update(tuple(key) for key in item['涉及分户'])
+
         def outside_replay(frame):
             mask = [(unit, code) not in active for unit, code in zip(frame['明细名称'], frame['科目编码'])]
             return frame.loc[mask]
@@ -117,7 +126,7 @@ class AgingWorkflow:
         source = orch.run(outside_replay(self.opening_input), outside_replay(self.journal_input))
         ledger = ContinuityLedger(self.cutoff_date, self.buckets, self.opening_date, self.opening_aging_columns)
         source += ledger.run(self.opening_input, rows, [*ticket_links, *links], temporary, active,
-                             pending=[*self.transfer_review['待核实'], *self.transfer_review['模型复核']])
+                             pending=pending_items)
         self.continuity_records = ledger.records
         self.continuity_consumed = ledger.consumed
         self.bill_transfer_records = ledger.bill_records
