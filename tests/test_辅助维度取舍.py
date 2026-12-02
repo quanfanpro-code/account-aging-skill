@@ -102,11 +102,11 @@ def test_不同凭证可以分别选择维度并沿用旧的整批选择(tmp_pat
     ])
     preview = execute(config, inspect_only=True)
     questions = {item['示例'][0]['凭证号']: item for item in preview['维度待选']}
-    assert set(questions) == {'记1', '记2'}
+    assert set(questions) == {'2023-2023-06-记1', '2023-2023-06-记2'}
     previous = '["序时账","","","","1122","应收账款",["客商","项目"],false,true]'
     config['dimension_choices'] = {previous: '客商'}
     assert execute(config, inspect_only=True)['计算预览'][0]['借方余额'] == 180
-    config['dimension_choices'][questions['记2']['选择编号']] = '项目'
+    config['dimension_choices'][questions['2023-2023-06-记2']['选择编号']] = '项目'
     assert execute(config)['结果'][0]['借方余额'] == 160
 
 
@@ -184,6 +184,6 @@ def test_一致的非客商维度只选一次_金额差异单列(tmp_path):
     outcome = execute(config, inspect_only=True)
     regular, exception = sorted(outcome['维度待选'], key=lambda item: -item['涉及组数'])
     assert regular['涉及组数'] == 9
-    assert exception['涉及组数'] == 1 and exception['示例'][0]['凭证号'] == '记9'
+    assert exception['涉及组数'] == 1 and exception['示例'][0]['凭证号'] == '2023-2023-06-记9'
     config['dimension_choices'] = {regular['选择编号']: '金融工具', exception['选择编号']: '项目'}
     assert execute(config)['结果'][0]['借方余额'] == 998
