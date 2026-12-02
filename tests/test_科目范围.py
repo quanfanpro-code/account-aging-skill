@@ -94,3 +94,71 @@ def test_非法类别报错():
         assert False, '应报错'
     except ValueError as error:
         assert '八类' in str(error)
+
+
+# ---- 入口集成（沿用 test_对话入口 的 tmp_path+xlsx 风格） ----
+
+def build_input(tmp_path):
+    from datetime import date
+    source = tmp_path / '账表.xlsx'
+    journal = pd.DataFrame([
+        [date(2024, 3, 1), '5', '122202', '内部往来_小集团', '城东物业', 1000, 0],
+        [date(2024, 3, 1), '6', '1122', '应收账款', '远大商贸', 0, 500],
+    ], columns=['日期', '凭证号', '科目编码', '科目名称', '明细名称', '借方金额', '贷方金额'])
+    journal.to_excel(source, index=False, sheet_name='序时账')
+    opening = pd.DataFrame([
+        ['122202', '内部往来_小集团', '远大商贸', 0, 300],
+    ], columns=['科目编码', '科目名称', '明细名称', '借方余额', '贷方余额'])
+    with pd.ExcelWriter(source, mode='a', engine='openpyxl') as writer:
+        opening.to_excel(writer, sheet_name='期初', index=False)
+    return {'input': str(source), 'journal_sheet': '序时账', 'opening_sheet': '期初',
+            'opening_date': '2024-01-01', 'cutoffs': ['2024-12-31'], 'output': str(tmp_path / '账龄.xlsx')}
+
+
+def _entry_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('aging_cli', Path(__file__).resolve().parents[1] / 'scripts/计算往来账龄.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_未确认时返回疑似科目清单(tmp_path):
+    module = _entry_module()
+    config = build_input(tmp_path)
+    result = module.execute(config, inspect_only=True)
+    assert result['status'] == 'needs_subject_confirmation'
+    assert [item['一级编码'] for item in result['疑似往来科目']] == ['1222']
+    assert '往来' in result['疑似往来科目'][0]['依据']
+
+
+def test_确认纳入后并入声明类别并披露(tmp_path):
+    from openpyxl import load_workbook
+    module = _entry_module()
+    config = build_input(tmp_path)
+    config['subject_scope'] = [{'一级编码': '1222', '类别': '其他应收款', '依据': '客户确认纳入'}]
+    assert module.execute(config, inspect_only=True)['status'] == 'ready'
+    result = module.execute(config)
+    assert result['status'] == 'complete'
+    book = load_workbook(config['output'], data_only=True)
+    rows = list(book['账龄计算结果'].values)
+    header = list(rows[0])
+    unit_col, subject_col = header.index('明细名称'), header.index('科目名称')
+    assert any(row[subject_col] == '其他应收款' and row[unit_col] == '城东物业' for row in rows[1:])
+    # 远大商贸两笔均为贷方余额（应收贷500+内部往来期初贷300），按反向余额重分类列示到负债方
+    cat_col = header.index('列示类别'); end_col = header.index('期末余额')
+    liability = [row for row in rows[1:] if row[unit_col] == '远大商贸']
+    assert liability and all(row[cat_col] == '负债' for row in liability), liability
+    assert abs(sum(float(row[end_col] or 0) for row in liability) - 800) < 0.01
+    params = {row[2]: row[3] for row in list(book['参数说明'].values)[1:] if row[2]}
+    assert params['凭证唯一标识'].startswith('凭证唯一标识=年份-期间')
+    assert '1222' in params['往来科目范围'] and '其他应收款' in params['往来科目范围']
+    book.close()
+
+
+def test_确认不纳入后不再询问(tmp_path):
+    module = _entry_module()
+    config = build_input(tmp_path)
+    config['subject_scope_reviewed'] = True
+    result = module.execute(config, inspect_only=True)
+    assert result['status'] != 'needs_subject_confirmation'

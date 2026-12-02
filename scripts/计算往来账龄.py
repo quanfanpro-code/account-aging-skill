@@ -18,6 +18,7 @@ from src.core.report import ReportGenerator
 from src.core.receivable_bills import BillConfirmationRequired
 from src.core.名称归一 import normalize_accounts
 from src.core.凭证标识 import compose_voucher_ids
+from src.core.科目范围 import suspect_subjects, apply_subject_scope
 from src.core.辅助维度 import choose_dimensions, DIMENSION_FIELDS, ENTRY_FIELDS
 
 DEFAULT_BUCKETS=[(0,365),(365,730),(730,1095),(1095,1460),(1460,1825),(1825,9999)]
@@ -88,6 +89,13 @@ def execute(config,*,inspect_only=False):
     labels=config.get('bucket_labels',DEFAULT_LABELS if buckets==DEFAULT_BUCKETS else None)
     ReportGenerator._get_bucket_labels({'buckets':buckets,'bucket_labels':labels})
     original_journal_count = len(journal)
+    if config.get('subject_scope') or config.get('subject_scope_reviewed'):
+        apply_subject_scope(journal, opening, config)
+    elif (candidates := suspect_subjects(opening, journal)):
+        return {'status': 'needs_subject_confirmation', '疑似往来科目': candidates,
+                '读取序时账行数': original_journal_count,
+                '说明': '以下一级科目疑似往来性质但不在八类标准科目内，集中请客户确认是否纳入及按哪类对待；'
+                        '确认后写入 subject_scope（每项含一级编码、类别、依据），确认全部不纳入则设置 subject_scope_reviewed=true 后重跑。'}
     opening, journal, dimension_records, dimension_questions = choose_dimensions(
         opening, journal, config.get('dimension_choices'), cutoff=max(cutoffs),
         include_receivable_bills=config.get('include_receivable_bills', True))
@@ -168,7 +176,11 @@ def execute(config,*,inspect_only=False):
             'continuity_records':flow.continuity_records,
             'continuity_consumed':flow.continuity_consumed,
             'transfer_pending':current_pending,
-            'temporary_identification_records':flow.temporary_identification_records}
+            'temporary_identification_records':flow.temporary_identification_records,
+            'voucher_id_policy':'凭证唯一标识=年份-期间-原编号（期间取期间列，缺失时用日期年月）；原始凭证号原样保留',
+            'subject_scope_policy':('往来科目范围：八类标准科目；经客户确认纳入：'
+                + '、'.join(f"{item['一级编码']}({item['类别']})" for item in config.get('subject_scope', []))
+                + '。') if config.get('subject_scope') else '往来科目范围：八类标准往来科目'}
         for title,frame in generator.build_frames(results,report_config):
             if title=='账龄计算结果':
                 frames.append(('账龄计算结果' if len(cutoffs)==1 else f'{cutoff}账龄结果',frame))
