@@ -17,6 +17,7 @@ from src.core.workflow import AgingWorkflow
 from src.core.report import ReportGenerator
 from src.core.receivable_bills import BillConfirmationRequired
 from src.core.名称归一 import normalize_accounts
+from src.core.凭证标识 import compose_voucher_ids
 from src.core.辅助维度 import choose_dimensions, DIMENSION_FIELDS, ENTRY_FIELDS
 
 DEFAULT_BUCKETS=[(0,365),(365,730),(730,1095),(1095,1460),(1460,1825),(1825,9999)]
@@ -47,6 +48,7 @@ def load_inputs(config):
         journal.loc[serial_dates, '日期'] = pd.to_datetime(
             raw_dates[serial_dates].astype(float), unit='D', origin=epoch, errors='coerce')
     if journal['日期'].isna().any(): raise ValueError('序时账存在无效日期，请先核实原始行，不能静默剔除')
+    compose_voucher_ids(journal)
     for field in ['借方金额','贷方金额']:
         original=journal[field]
         converted=pd.to_numeric(original.astype(str).str.replace(',','',regex=False),errors='coerce')
