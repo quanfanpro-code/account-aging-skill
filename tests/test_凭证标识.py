@@ -51,3 +51,41 @@ def test_voucher_key优先标识退用原号():
     assert voucher_key({'凭证号': '00118'}) == '00118'
     assert voucher_key({}) == ''
     assert voucher_key({'凭证标识': ''}) == ''
+
+
+def test_跨月同号凭证经完整流程不串组(tmp_path):
+    from datetime import date
+    from openpyxl import load_workbook
+    source = tmp_path / '账表.xlsx'
+    journal = pd.DataFrame([
+        [date(2023, 1, 4), '9', '1122', '应收账款', '单位甲', 500, 0, '', ''],
+        [date(2023, 1, 5), '1', '1121', '应收票据', '单位甲', 200, 0, '商业承兑', '票1'],
+        [date(2023, 1, 5), '1', '1122', '应收账款', '单位甲', 0, 200, '', ''],
+        [date(2023, 2, 6), '1', '1121', '应收票据', '单位甲', 300, 0, '商业承兑', '票2'],
+        [date(2023, 2, 6), '1', '1122', '应收账款', '单位甲', 0, 300, '', ''],
+    ], columns=['日期', '凭证号', '科目编码', '科目名称', '明细名称', '借方金额', '贷方金额', '票据类型', '票据号'])
+    journal['期间'] = ['2023-01', '2023-01', '2023-01', '2023-02', '2023-02']
+    journal.to_excel(source, index=False, sheet_name='序时账')
+    config = {'input': str(source), 'journal_sheet': '序时账', 'zero_opening': True,
+              'cutoffs': ['2025-12-31'], 'output': str(tmp_path / '账龄.xlsx')}
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('aging_cli', Path(__file__).resolve().parents[1] / 'scripts/计算往来账龄.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.execute(config, inspect_only=True)['status'] == 'ready'
+    result = module.execute(config)
+    assert result['status'] == 'complete'
+    book = load_workbook(config['output'], data_only=True)
+    rows = list(book['计算用序时账'].values)
+    header = list(rows[0])
+    assert '凭证标识' in header
+    column = header.index('凭证标识')
+    values = {row[column] for row in rows[1:]}
+    assert values == {'2023-2023-01-9', '2023-2023-01-1', '2023-2023-02-1'}
+    # 票据承接各自配对同月同凭证的应收行：1月票据对应1月应收、2月对应2月，不跨月错配
+    policy = list(book['票据口径确认'].values)
+    policy_header = list(policy[0])
+    out_col, in_col = policy_header.index('转出行'), policy_header.index('转入行')
+    pairs = {(row[out_col], row[in_col]) for row in policy[1:] if row[out_col] is not None}
+    assert pairs == {(4, 3), (6, 5)}, pairs
+    book.close()

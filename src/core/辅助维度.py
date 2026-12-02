@@ -8,6 +8,7 @@ import pandas as pd
 
 from src.core.current_accounts import classify_current_account
 from src.core.receivable_bills import money, text
+from src.core.凭证标识 import voucher_key
 from src.core.往来转移识别 import context, row_id
 
 
@@ -65,7 +66,7 @@ def _groups(frame, column, kind, cutoff, include_bills):
         if kind == '序时账':
             if cutoff is not None and pd.Timestamp(row['日期']).date() > cutoff:
                 continue
-            voucher = tuple(text(row.get(field)) for field in ('日期', '凭证字', '凭证号'))
+            voucher = (text(row.get('日期')), text(row.get('凭证字')), voucher_key(row))
             document = text(row.get('业务单号'))
             entry = next((text(row.get(name)) for name in ENTRY_FIELDS if text(row.get(name))), '')
         vouchers[context(row), subject, voucher].append((document, entry, dimension, position, row))

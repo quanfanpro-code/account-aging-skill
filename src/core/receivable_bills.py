@@ -9,6 +9,7 @@ import re
 import pandas as pd
 
 from src.core.fifo_engine import FIFOEngine
+from src.core.凭证标识 import voucher_key
 from src.core.models import AgingEntry, AgingResult
 
 NAMES={'1121':'应收票据','1122':'应收账款'}
@@ -66,7 +67,7 @@ class ReceivableBillEngine:
             credit=money(normalized['credit'])-money(row.get('_转科目贷方',0))
             if min(debit,credit)<0: raise ValueError('暂估承接标记超过原分录金额')
             row.update(id=identifier,position=position,day=day.date(),code=code,unit=unit,
-                debit=debit,credit=credit,bill_id=text(row.get('票据号')),voucher=text(row.get('凭证号')))
+                debit=debit,credit=credit,bill_id=text(row.get('票据号')),voucher=voucher_key(row))
             rows.append(row)
         if len({r['id'] for r in rows})!=len(rows):
             raise ValueError('原账行号必须唯一')

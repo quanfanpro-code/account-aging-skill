@@ -204,7 +204,7 @@ def execute(config,*,inspect_only=False):
     frames += [(title,pd.concat(parts,ignore_index=True)) for title,parts in shared.items()]
     if dimension_records:
         frames.append(('辅助核算维度取舍', pd.DataFrame(dimension_records)))
-    journal_columns=[name for name in ['原账行号','日期','凭证号','科目编码','科目名称','原始往来单位','明细名称','借方金额','贷方金额','摘要','票据类型','票据号',
+    journal_columns=[name for name in ['原账行号','日期','凭证号','凭证标识','科目编码','科目名称','原始往来单位','明细名称','借方金额','贷方金额','摘要','票据类型','票据号',
         '原科目编码','原科目名称','原账文件','原账工作表','输入补充依据','业务单号','对方科目',
         '辅助核算编码','账套','核算组织','币种','凭证字','记账顺序','过账序号',*DIMENSION_FIELDS,*ENTRY_FIELDS] if name in journal]
     frames.append(('计算用序时账',journal[journal_columns].rename(columns={'明细名称':'往来单位'})))

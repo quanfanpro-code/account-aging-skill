@@ -8,6 +8,7 @@ import pandas as pd
 
 from src.core.current_accounts import ACCOUNT_RULES, BLANK_DETAIL
 from src.core.receivable_bills import money, text
+from src.core.凭证标识 import voucher_key
 
 
 NAMES = {code: name for name, code, _ in ACCOUNT_RULES} | {'1121': '应收票据'}
@@ -77,7 +78,7 @@ class Posting:
 
     @property
     def voucher(self):
-        return text(self.row.get('凭证号'))
+        return voucher_key(self.row)
 
     @property
     def group(self):
@@ -331,7 +332,7 @@ def review_transfers(opening, rows, *, cutoff, decisions=(), reserved=None, raw_
         all_dates = pd.to_datetime(raw_journal['日期'], errors='coerce', format='mixed').dt.date.tolist()
         for position, (raw, day) in enumerate(zip(raw_journal.to_dict('records'), all_dates), start=2):
             subject = text(raw.get('科目名称'))
-            voucher = text(raw.get('凭证号'))
+            voucher = voucher_key(raw)
             original_id = row_id(raw.get('原账行号'), position)
             if voucher and original_id not in rows_by_id:
                 key = context(raw), day, text(raw.get('凭证字')), voucher
