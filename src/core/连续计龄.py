@@ -2,6 +2,8 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from graphlib import CycleError, TopologicalSorter
+from heapq import heapify, heappop, heappush
 import re
 
 from src.core.fifo_engine import FIFOEngine
@@ -234,6 +236,53 @@ class ContinuityLedger:
                 return False
         return True
 
+    @staticmethod
+    def _replay_positions(rows, moves, temporary):
+        """只调整含反序承接的当天，保留各分户原有收付款次序。"""
+        affected = {(m.source.scope, m.source.day) for m in moves
+                    if m.source.day == m.target.day and m.source.review_group != m.target.review_group
+                    and m.target.position < m.source.position and not m.source.order_reliable}
+        if not affected:
+            return {}
+        graphs = {key: TopologicalSorter() for key in affected}
+        slots = defaultdict(list)
+        previous = {}
+        for row in rows:
+            group = row.scope, row.day
+            if group in graphs:
+                key = group, row.key
+                graphs[group].add(row.position, *previous.get(key, ()))
+                previous[key] = (row.position,)
+                slots[group].append(row.position)
+        for move in (*moves, *temporary):
+            s, t = move.source, move.target
+            group = s.scope, s.day
+            if group in graphs and s.day == t.day:
+                first, last = s.position, t.position
+                if s.review_group == t.review_group or move.kind == TEMPORARY:
+                    first, last = sorted((first, last))
+                graphs[group].add(last, first)
+        positions = {}
+        for group, graph in graphs.items():
+            try:
+                graph.prepare()
+            except CycleError:
+                # 相互冲突的先后要求保留原序，仍然反序的承接由原有检查标为待核实。
+                pass
+            ready = list(graph.get_ready())
+            heapify(ready)
+            ordered = []
+            while ready:
+                pos = heappop(ready)
+                ordered.append(pos)
+                graph.done(pos)
+                for other in graph.get_ready():
+                    heappush(ready, other)
+            blocked = set(slots[group]).difference(ordered)
+            ordered.extend(pos for pos in slots[group] if pos in blocked)
+            positions.update(zip(ordered, slots[group]))
+        return positions
+
     def run(self, opening, rows, moves, temporary, active, *, pending=()):
         for item in pending:
             self._track_pending(item)
@@ -255,20 +304,30 @@ class ContinuityLedger:
 
         first_departure = {}
         by_source = defaultdict(list)
+        accepted = []
         for move in moves:
-            if not self._reliable_order(move, day_vouchers):
+            if self._reliable_order(move, day_vouchers):
+                accepted.append(move)
+            else:
                 self._pending(move, '同日涉及多个凭证，先后顺序须核实')
-                continue
+        replay = self._replay_positions(active_rows, accepted, temporary)
+
+        def position(row):
+            return replay.get(row.position, row.position)
+
+        if replay:
+            active_rows.sort(key=position)
+        for move in accepted:
             first = move.source
             same_voucher = move.source.review_group == move.target.review_group
-            if same_voucher and move.target.position < first.position:
+            if same_voucher and position(move.target) < position(first):
                 first = move.target
-            elif move.source.day == move.target.day and move.target.position < first.position:
+            elif move.source.day == move.target.day and position(move.target) < position(first):
                 self._pending(move, '转入行记录在转出行之前，须核实记账顺序')
                 continue
             by_source[move.source.id].append(move)
             previous = first_departure.get(move.source.id)
-            if previous is None or first.position < previous.position:
+            if previous is None or position(first) < position(previous):
                 first_departure[move.source.id] = first
             arrival_row = first if same_voucher else move.target
             arrivals[arrival_row.id].append(move)
